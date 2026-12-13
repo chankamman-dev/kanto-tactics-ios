@@ -26,6 +26,45 @@ enum DuoDisplayState: String {
     }
 }
 
+/// Custom WKWebView that spans full-bleed edge-to-edge while preserving real hardware safeAreaInsets
+/// (which SwiftUI's .ignoresSafeArea() would otherwise strip to .zero), ensuring CSS env(safe-area-inset-*)
+/// and the game's JS safe-area probe always receive accurate hardware cutout / home-indicator insets.
+final class FullBleedSafeAreaWebView: WKWebView {
+    var hardwareSafeAreaInsets: UIEdgeInsets = .zero {
+        didSet {
+            if oldValue != hardwareSafeAreaInsets {
+                safeAreaInsetsDidChange()
+            }
+        }
+    }
+
+    var forwardHardwareSafeArea: Bool = true {
+        didSet {
+            if oldValue != forwardHardwareSafeArea {
+                safeAreaInsetsDidChange()
+            }
+        }
+    }
+
+    override var safeAreaInsets: UIEdgeInsets {
+        if forwardHardwareSafeArea {
+            let winInsets = window?.safeAreaInsets ?? .zero
+            return UIEdgeInsets(
+                top: max(hardwareSafeAreaInsets.top, winInsets.top),
+                left: max(hardwareSafeAreaInsets.left, winInsets.left),
+                bottom: max(hardwareSafeAreaInsets.bottom, winInsets.bottom),
+                right: max(hardwareSafeAreaInsets.right, winInsets.right)
+            )
+        }
+        return super.safeAreaInsets
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        safeAreaInsetsDidChange()
+    }
+}
+
 final class WebViewModel: ObservableObject {
     static let gameURL = URL(string: "https://einoow.com/kanto-tactics")!
 
@@ -36,11 +75,13 @@ final class WebViewModel: ObservableObject {
 
     @Published var displayState: DuoDisplayState = .outer
     @Published var currentWindowSize: CGSize = .zero
+    @Published var currentHardwareInsets: UIEdgeInsets = .zero
 
     @Published var outerPageZoom: Double {
         didSet {
             UserDefaults.standard.set(outerPageZoom, forKey: "kt_duo_zoom_outer")
             applyCurrentZoom()
+            scheduleViewportReflow()
         }
     }
 
@@ -48,12 +89,23 @@ final class WebViewModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(innerPageZoom, forKey: "kt_duo_zoom_inner")
             applyCurrentZoom()
+            scheduleViewportReflow()
+        }
+    }
+
+    /// Extra top breathing room on Outer Portrait (punch-hole camera / status area when statusBarHidden=true)
+    @Published var outerTopExtraPadding: Double {
+        didSet {
+            UserDefaults.standard.set(outerTopExtraPadding, forKey: "kt_duo_outer_top_pad")
+            updateWebViewSafeArea()
+            scheduleViewportReflow()
         }
     }
 
     @Published var safeAreaMode: SafeAreaMode {
         didSet {
             UserDefaults.standard.set(safeAreaMode.rawValue, forKey: "kt_duo_safe_area_mode")
+            updateWebViewSafeArea()
             scheduleViewportReflow()
         }
     }
@@ -78,9 +130,8 @@ final class WebViewModel: ObservableObject {
         }
     }
 
-    weak var webView: WKWebView?
-    private var reflowWorkItemShort: DispatchWorkItem?
-    private var reflowWorkItemLong: DispatchWorkItem?
+    weak var webView: FullBleedSafeAreaWebView?
+    private var reflowWorkItems: [DispatchWorkItem] = []
 
     init() {
         let savedOuter = UserDefaults.standard.double(forKey: "kt_duo_zoom_outer")
@@ -89,6 +140,12 @@ final class WebViewModel: ObservableObject {
         let savedInner = UserDefaults.standard.double(forKey: "kt_duo_zoom_inner")
         self.innerPageZoom = savedInner > 0 ? savedInner : 1.0
 
+        if UserDefaults.standard.object(forKey: "kt_duo_outer_top_pad") != nil {
+            self.outerTopExtraPadding = UserDefaults.standard.double(forKey: "kt_duo_outer_top_pad")
+        } else {
+            self.outerTopExtraPadding = 10.0
+        }
+
         let savedSafeArea = UserDefaults.standard.string(forKey: "kt_duo_safe_area_mode") ?? SafeAreaMode.immersive.rawValue
         self.safeAreaMode = SafeAreaMode(rawValue: savedSafeArea) ?? .immersive
 
@@ -96,7 +153,7 @@ final class WebViewModel: ObservableObject {
         self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
     }
 
-    func updateGeometry(size: CGSize, horizontalSizeClass: UserInterfaceSizeClass?) {
+    func updateGeometry(size: CGSize, safeArea: EdgeInsets, horizontalSizeClass: UserInterfaceSizeClass?) {
         let newState: DuoDisplayState
         if horizontalSizeClass == .regular || min(size.width, size.height) >= 560 {
             newState = .inner
@@ -104,18 +161,38 @@ final class WebViewModel: ObservableObject {
             newState = .outer
         }
 
-        let sizeChanged = abs(currentWindowSize.width - size.width) > 1 || abs(currentWindowSize.height - size.height) > 1
+        let uiInsets = UIEdgeInsets(
+            top: safeArea.top,
+            left: safeArea.leading,
+            bottom: safeArea.bottom,
+            right: safeArea.trailing
+        )
+
+        let sizeChanged = abs(currentWindowSize.width - size.width) > 0.5 || abs(currentWindowSize.height - size.height) > 0.5
+        let insetsChanged = currentHardwareInsets != uiInsets
         let stateChanged = displayState != newState
 
         currentWindowSize = size
+        currentHardwareInsets = uiInsets
         if stateChanged {
             displayState = newState
         }
 
-        if sizeChanged || stateChanged {
+        if sizeChanged || insetsChanged || stateChanged {
+            updateWebViewSafeArea()
             applyCurrentZoom()
             scheduleViewportReflow()
         }
+    }
+
+    func updateWebViewSafeArea() {
+        guard let webView = webView else { return }
+        let isOuterPortrait = displayState == .outer && currentWindowSize.height > currentWindowSize.width
+        let extraTop = isOuterPortrait ? CGFloat(outerTopExtraPadding) : 0
+        var adjusted = currentHardwareInsets
+        adjusted.top = max(adjusted.top, extraTop)
+        webView.forwardHardwareSafeArea = (safeAreaMode == .immersive)
+        webView.hardwareSafeAreaInsets = adjusted
     }
 
     func applyCurrentZoom() {
@@ -126,39 +203,47 @@ final class WebViewModel: ObservableObject {
         }
     }
 
-    /// Synchronize WebGL canvas and responsive CSS layout after iPhone Duo fold/unfold/rotation
+    /// Multi-stage reflow wave across 60ms..1500ms so both layout-Bh_LflOD.js (450ms safe-area probe)
+    /// and React-Three-Fiber's HybridScene ResizeObserver / camera.setViewOffset re-center the 3D hex board
+    /// accurately after outer/inner fold, rotation, or pageZoom changes.
     func scheduleViewportReflow() {
-        reflowWorkItemShort?.cancel()
-        reflowWorkItemLong?.cancel()
+        for item in reflowWorkItems {
+            item.cancel()
+        }
+        reflowWorkItems.removeAll()
 
         let syncJS = """
         (function() {
             window.scrollTo(0, 0);
+            var w = window.innerWidth;
+            var h = window.innerHeight;
+            var sceneWrap = document.querySelector('.scene > div');
+            if (sceneWrap && w > 0 && h > 0) {
+                sceneWrap.style.width = (w - 0.5) + 'px';
+                sceneWrap.style.height = (h - 0.5) + 'px';
+                requestAnimationFrame(function() {
+                    sceneWrap.style.width = '100%';
+                    sceneWrap.style.height = '100%';
+                    window.dispatchEvent(new Event('resize'));
+                });
+            }
             window.dispatchEvent(new Event('resize'));
             if (window.visualViewport) {
                 try { window.visualViewport.dispatchEvent(new Event('resize')); } catch (e) {}
             }
-            requestAnimationFrame(function() {
-                window.dispatchEvent(new Event('resize'));
-            });
         })();
         """
 
-        let shortWork = DispatchWorkItem { [weak self] in
-            guard let webView = self?.webView else { return }
-            webView.scrollView.setContentOffset(.zero, animated: false)
-            webView.evaluateJavaScript(syncJS, completionHandler: nil)
+        let delays: [TimeInterval] = [0.06, 0.25, 0.58, 1.05, 1.55]
+        for delay in delays {
+            let work = DispatchWorkItem { [weak self] in
+                guard let webView = self?.webView else { return }
+                webView.scrollView.setContentOffset(.zero, animated: false)
+                webView.evaluateJavaScript(syncJS, completionHandler: nil)
+            }
+            reflowWorkItems.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
-        let longWork = DispatchWorkItem { [weak self] in
-            guard let webView = self?.webView else { return }
-            webView.scrollView.setContentOffset(.zero, animated: false)
-            webView.evaluateJavaScript(syncJS, completionHandler: nil)
-        }
-
-        reflowWorkItemShort = shortWork
-        reflowWorkItemLong = longWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: shortWork)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: longWork)
     }
 
     func reload() {
@@ -200,7 +285,7 @@ struct GameWebView: UIViewRepresentable {
         Coordinator(viewModel: viewModel)
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> FullBleedSafeAreaWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
@@ -208,16 +293,8 @@ struct GameWebView: UIViewRepresentable {
         config.allowsAirPlayForMediaPlayback = false
         config.allowsPictureInPictureMediaPlayback = false
 
-        // Bridge navigator.vibrate to native iOS Taptic Engine
         config.userContentController.add(context.coordinator, name: "ktHaptics")
 
-        // iPhone Duo foldable adaptation script:
-        // - Outer screen (5.4"): 466x678 (portrait) / 678x466 (landscape)
-        // - Inner screen (7.6"): 626x890 (portrait) / 890x626 (landscape)
-        // 1. Lock accidental pinch-zoom while keeping viewport-fit=cover
-        // 2. Pad hub edges & top speech bubble clear of camera cutouts / Dynamic Island on both displays
-        // 3. Preserve native touch-action: none for unit dragging & Apple Pencil (USB-C)
-        // 4. Shim navigator.vibrate to native iOS haptics
         let iphoneDuoAdaptJS = """
         (function() {
             var vp = document.querySelector('meta[name="viewport"]');
@@ -251,7 +328,21 @@ struct GameWebView: UIViewRepresentable {
                     user-select: text !important;
                     font-size: 16px !important;
                 }
-                /* Safe-area protection for iPhone Duo outer & inner displays */
+
+                /* 1. Force WebGL board wrapper & canvas to always fill current viewport */
+                .scene,
+                .scene > div,
+                .scene canvas[data-kt-board] {
+                    width: 100% !important;
+                    height: 100% !important;
+                }
+
+                /* 2. Hide floating Discord/X badge so it never collides with top stage bar */
+                .dc-mini {
+                    display: none !important;
+                }
+
+                /* 3. Hub safe-area padding across iPhone Duo outer & inner displays */
                 .hub-herot {
                     padding-left: max(18px, env(safe-area-inset-left)) !important;
                     padding-right: max(18px, env(safe-area-inset-right)) !important;
@@ -263,7 +354,6 @@ struct GameWebView: UIViewRepresentable {
                     padding-bottom: max(18px, env(safe-area-inset-bottom)) !important;
                     box-sizing: border-box !important;
                 }
-                /* Outer display landscape (678x466) compact height protection */
                 @media (orientation: landscape) and (max-height: 520px) {
                     .hub-rail .hub-hero {
                         min-height: 290px !important;
@@ -271,15 +361,53 @@ struct GameWebView: UIViewRepresentable {
                         box-sizing: border-box !important;
                     }
                 }
-                /* Inner display landscape (890x626, hub-rail): keep top speech bubble clear of camera cutout / status bar */
                 @media (orientation: landscape) and (min-height: 521px) and (max-width: 1099px) {
-                    .hub-rail .hub-top {
-                        padding-top: env(safe-area-inset-top) !important;
-                    }
+                    .hub-rail .hub-top,
                     .hub-rail .hub-hero {
                         padding-top: env(safe-area-inset-top) !important;
                     }
                 }
+
+                /* 4. iPhone Duo OUTER PORTRAIT (466x678, data-layout="portrait"):
+                   - Slightly compact card height on short portrait so the hex board gets more vertical room
+                   - Dock [Stats][Items][Bag] inline on the right side of the Fight button row (single-player),
+                     clearing them completely off the bottom-right corner of the hex board! */
+                @media (orientation: portrait) and (max-height: 760px) {
+                    html[data-layout="portrait"] {
+                        --card-h: 76px !important;
+                    }
+                }
+                html[data-layout="portrait"]:not([data-pvp]) .app:has(.itembar.bag:not(:has(.it-slot))):not(:has(.cs-btn)) .bottom > :is(.fight, .combatpanel) {
+                    margin-right: 98px !important;
+                    width: auto !important;
+                }
+                html[data-layout="portrait"]:not([data-pvp]) .app:has(.itembar.bag:not(:has(.it-slot))):has(.cs-btn) .bottom > :is(.fight, .combatpanel) {
+                    margin-right: 144px !important;
+                    width: auto !important;
+                }
+                html[data-layout="portrait"]:not([data-pvp]) .app .itembar.bag:not(:has(.it-slot)) {
+                    --isz: 42px !important;
+                    margin-bottom: -51px !important;
+                    z-index: 15 !important;
+                }
+
+                /* 5. iPhone Duo OUTER LANDSCAPE (678x466, data-layout="landscape"):
+                   Move [Bag][Items][Stats] out of the top-center (where they covered the "普通·2/13" wave chip)
+                   down into the empty bottom-left grass strip below the 2-column bench, symmetric with Fight! */
+                html[data-layout="landscape"] .app .itembar.bag:not(:has(.it-slot)) {
+                    --isz: 40px !important;
+                    left: calc(8px + var(--ins, 0px)) !important;
+                    top: auto !important;
+                    bottom: calc(var(--strip-b, 4px) + var(--strip-h, 72px) + 8px) !important;
+                    z-index: 15 !important;
+                }
+
+                /* 6. iPhone Duo INNER LANDSCAPE (890x626, desktop + narrow):
+                   Shift bag to far-left margin clear of Meowth & bottom-left hexes */
+                html[data-layout="desktop"][data-hud="narrow"] .app .itembar.bag:not(:has(.it-slot)) {
+                    left: max(10px, env(safe-area-inset-left)) !important;
+                }
+
                 .hub-scroll::-webkit-scrollbar,
                 .hub-dock::-webkit-scrollbar,
                 .avt-strip::-webkit-scrollbar {
@@ -290,6 +418,22 @@ struct GameWebView: UIViewRepresentable {
             `;
             if (document.head) {
                 document.head.appendChild(style);
+            }
+
+            // Watch root resize inside JS as well so delayed layout settles re-notify Three.js & HUD
+            if (window.ResizeObserver && document.documentElement) {
+                var roTimer1 = 0, roTimer2 = 0;
+                var ro = new ResizeObserver(function() {
+                    clearTimeout(roTimer1);
+                    clearTimeout(roTimer2);
+                    roTimer1 = setTimeout(function() {
+                        window.dispatchEvent(new Event('resize'));
+                    }, 480);
+                    roTimer2 = setTimeout(function() {
+                        window.dispatchEvent(new Event('resize'));
+                    }, 1050);
+                });
+                ro.observe(document.documentElement);
             }
 
             try {
@@ -318,7 +462,7 @@ struct GameWebView: UIViewRepresentable {
         )
         config.userContentController.addUserScript(userScript)
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = FullBleedSafeAreaWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.scrollView.delegate = context.coordinator
@@ -347,6 +491,7 @@ struct GameWebView: UIViewRepresentable {
 
         context.coordinator.observeProgress(of: webView)
         viewModel.webView = webView
+        viewModel.updateWebViewSafeArea()
 
         let request = URLRequest(url: WebViewModel.gameURL, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30)
         webView.load(request)
@@ -354,10 +499,11 @@ struct GameWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {
+    func updateUIView(_ uiView: FullBleedSafeAreaWebView, context: Context) {
         let targetZoom = viewModel.activePageZoom
         if abs(uiView.pageZoom - targetZoom) > 0.001 {
             uiView.pageZoom = targetZoom
+            viewModel.scheduleViewportReflow()
         }
     }
 
@@ -416,6 +562,7 @@ struct GameWebView: UIViewRepresentable {
                 self.viewModel.isLoading = false
                 self.viewModel.hasLoadedOnce = true
                 self.viewModel.errorMessage = nil
+                self.viewModel.updateWebViewSafeArea()
                 self.viewModel.applyCurrentZoom()
                 self.viewModel.scheduleViewportReflow()
             }

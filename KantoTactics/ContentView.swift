@@ -6,12 +6,22 @@ struct ContentView: View {
     @StateObject private var viewModel = WebViewModel()
     @State private var showMenu = false
 
+    // Draggable edge-snapping floating trigger state (persisted across launches, defaults below top-right menu gear)
+    @AppStorage("kt_fab_on_left") private var fabOnLeft: Bool = false
+    @AppStorage("kt_fab_y_ratio") private var fabYRatio: Double = 0.27
+    @GestureState private var dragTranslation: CGSize = .zero
+
     private let backgroundColor = Color(red: 0.06, green: 0.08, blue: 0.14)
     private let zoomOptions: [(label: String, value: Double)] = [
-        ("85%", 0.85),
-        ("92%", 0.92),
+        ("88%", 0.88),
+        ("94%", 0.94),
         ("100%", 1.0),
-        ("110%", 1.1)
+        ("108%", 1.08)
+    ]
+    private let outerTopPadOptions: [(label: String, value: Double)] = [
+        ("0pt", 0.0),
+        ("+10pt", 10.0),
+        ("+24pt", 24.0)
     ]
 
     var body: some View {
@@ -30,18 +40,30 @@ struct ContentView: View {
                     errorOverlay(message: errorMessage)
                 }
 
-                floatingControls
+                floatingControls(in: proxy)
             }
             .onAppear {
                 UIApplication.shared.isIdleTimerDisabled = true
                 AppDelegate.applyOrientation(viewModel.orientationMode)
-                viewModel.updateGeometry(size: proxy.size, horizontalSizeClass: horizontalSizeClass)
+                viewModel.updateGeometry(
+                    size: proxy.size,
+                    safeArea: proxy.safeAreaInsets,
+                    horizontalSizeClass: horizontalSizeClass
+                )
             }
             .onChange(of: proxy.size) { newSize in
-                viewModel.updateGeometry(size: newSize, horizontalSizeClass: horizontalSizeClass)
+                viewModel.updateGeometry(
+                    size: newSize,
+                    safeArea: proxy.safeAreaInsets,
+                    horizontalSizeClass: horizontalSizeClass
+                )
             }
             .onChange(of: horizontalSizeClass) { newClass in
-                viewModel.updateGeometry(size: proxy.size, horizontalSizeClass: newClass)
+                viewModel.updateGeometry(
+                    size: proxy.size,
+                    safeArea: proxy.safeAreaInsets,
+                    horizontalSizeClass: newClass
+                )
             }
         }
         .statusBarHidden(true)
@@ -131,48 +153,75 @@ struct ContentView: View {
         }
     }
 
-    private var floatingControls: some View {
-        ZStack(alignment: .topTrailing) {
+    private func floatingControls(in proxy: GeometryProxy) -> some View {
+        let w = max(proxy.size.width, 1)
+        let h = max(proxy.size.height, 1)
+        let minY: CGFloat = 78
+        let maxY: CGFloat = max(minY, h - 88)
+        let baseX: CGFloat = fabOnLeft ? 18 : (w - 18)
+        let baseY: CGFloat = min(max(CGFloat(fabYRatio) * h, minY), maxY)
+
+        let liveX = min(max(baseX + dragTranslation.width, 18), w - 18)
+        let liveY = min(max(baseY + dragTranslation.height, minY), maxY)
+
+        let dragGesture = DragGesture(minimumDistance: 6)
+            .updating($dragTranslation) { value, state, _ in
+                state = value.translation
+            }
+            .onEnded { value in
+                let finalX = baseX + value.translation.width
+                let finalY = min(max(baseY + value.translation.height, minY), maxY)
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                    fabOnLeft = (finalX < w * 0.5)
+                    fabYRatio = Double(finalY / h)
+                }
+            }
+
+        return ZStack {
             if showMenu {
-                Color.black.opacity(0.35)
+                Color.black.opacity(0.38)
                     .ignoresSafeArea()
                     .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.2)) { showMenu = false }
                     }
 
                 settingsPanel
-                    .padding(.top, 10)
-                    .padding(.trailing, 10)
-                    .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .topTrailing)))
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: fabOnLeft ? .topLeading : .topTrailing
+                    )
+                    .padding(.top, 14)
+                    .padding(.horizontal, 12)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
             } else {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { showMenu = true }
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.82))
-                        .frame(width: 30, height: 30)
-                        .background(Color.black.opacity(0.38))
-                        .clipShape(Circle())
-                        .overlay(
-                            Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                        )
-                }
-                .padding(.top, 8)
-                .padding(.trailing, 8)
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(width: 28, height: 28)
+                    .background(Color.black.opacity(0.42))
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                    )
+                    .contentShape(Circle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.2)) { showMenu = true }
+                    }
+                    .gesture(dragGesture)
+                    .position(x: liveX, y: liveY)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
     }
 
     private var settingsPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("iPhone Duo 折叠适配")
+                    Text("iPhone Duo 折叠适配 v1.3")
                         .font(.caption.bold())
                         .foregroundColor(.white)
-                    Text("\(viewModel.displayState.label) · \(Int(viewModel.currentWindowSize.width))×\(Int(viewModel.currentWindowSize.height))")
+                    Text("\(viewModel.displayState.label) · \(Int(viewModel.currentWindowSize.width))×\(Int(viewModel.currentWindowSize.height))（悬浮球可拖动）")
                         .font(.caption2)
                         .foregroundColor(.cyan.opacity(0.9))
                 }
@@ -186,13 +235,12 @@ struct ContentView: View {
                 }
             }
 
-            // Quick actions
             HStack(spacing: 8) {
                 quickActionButton("刷新", icon: "arrow.clockwise") {
                     viewModel.reload()
                     showMenu = false
                 }
-                quickActionButton("重排画面", icon: "arrow.up.left.and.arrow.down.right") {
+                quickActionButton("居中棋盘", icon: "scope") {
                     viewModel.scheduleViewportReflow()
                     showMenu = false
                 }
@@ -208,8 +256,7 @@ struct ContentView: View {
 
             Divider().background(Color.white.opacity(0.2))
 
-            // Independent per-screen zoom (Outer vs Inner remembered separately!)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text("当前屏幕缩放（外屏 / 内屏独立记忆）")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
@@ -231,8 +278,29 @@ struct ContentView: View {
                 }
             }
 
-            // Safe area / cutout mode
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("外屏竖屏顶部留白（避开前摄挖孔）")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.75))
+                HStack(spacing: 6) {
+                    ForEach(outerTopPadOptions, id: \.value) { option in
+                        let selected = abs(viewModel.outerTopExtraPadding - option.value) < 0.5
+                        Button {
+                            viewModel.outerTopExtraPadding = option.value
+                        } label: {
+                            Text(option.label)
+                                .font(.caption2.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(selected ? Color.red : Color.white.opacity(0.12))
+                                .foregroundColor(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
                 Text("挖孔 / 安全区模式")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
@@ -254,9 +322,8 @@ struct ContentView: View {
                 }
             }
 
-            // Orientation control
-            VStack(alignment: .leading, spacing: 6) {
-                Text("屏幕方向（推荐全方向自适应）")
+            VStack(alignment: .leading, spacing: 5) {
+                Text("屏幕方向")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
                 HStack(spacing: 6) {
@@ -278,9 +345,9 @@ struct ContentView: View {
             }
         }
         .padding(14)
-        .frame(width: 288)
+        .frame(width: 292)
         .background(.ultraThinMaterial)
-        .background(Color.black.opacity(0.55))
+        .background(Color.black.opacity(0.58))
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(
             RoundedRectangle(cornerRadius: 16)
