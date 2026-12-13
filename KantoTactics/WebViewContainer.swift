@@ -8,8 +8,20 @@ enum SafeAreaMode: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .immersive: return "灵动岛智能避让"
+        case .immersive: return "原生铺满避让"
         case .boxed: return "安全区边框"
+        }
+    }
+}
+
+enum DuoDisplayState: String {
+    case outer = "outer"
+    case inner = "inner"
+
+    var label: String {
+        switch self {
+        case .outer: return "外屏 / 紧凑"
+        case .inner: return "内屏展开"
         }
     }
 }
@@ -22,36 +34,131 @@ final class WebViewModel: ObservableObject {
     @Published var loadProgress: Double = 0.0
     @Published var errorMessage: String? = nil
 
-    @Published var pageZoom: Double {
+    @Published var displayState: DuoDisplayState = .outer
+    @Published var currentWindowSize: CGSize = .zero
+
+    @Published var outerPageZoom: Double {
         didSet {
-            UserDefaults.standard.set(pageZoom, forKey: "kt_page_zoom")
-            webView?.pageZoom = pageZoom
+            UserDefaults.standard.set(outerPageZoom, forKey: "kt_duo_zoom_outer")
+            applyCurrentZoom()
+        }
+    }
+
+    @Published var innerPageZoom: Double {
+        didSet {
+            UserDefaults.standard.set(innerPageZoom, forKey: "kt_duo_zoom_inner")
+            applyCurrentZoom()
         }
     }
 
     @Published var safeAreaMode: SafeAreaMode {
         didSet {
-            UserDefaults.standard.set(safeAreaMode.rawValue, forKey: "kt_safe_area_mode")
+            UserDefaults.standard.set(safeAreaMode.rawValue, forKey: "kt_duo_safe_area_mode")
+            scheduleViewportReflow()
         }
     }
 
     @Published var orientationMode: OrientationMode {
         didSet {
             AppDelegate.applyOrientation(orientationMode)
+            scheduleViewportReflow()
+        }
+    }
+
+    var activePageZoom: Double {
+        get {
+            displayState == .inner ? innerPageZoom : outerPageZoom
+        }
+        set {
+            if displayState == .inner {
+                innerPageZoom = newValue
+            } else {
+                outerPageZoom = newValue
+            }
         }
     }
 
     weak var webView: WKWebView?
+    private var reflowWorkItemShort: DispatchWorkItem?
+    private var reflowWorkItemLong: DispatchWorkItem?
 
     init() {
-        let savedZoom = UserDefaults.standard.double(forKey: "kt_page_zoom")
-        self.pageZoom = savedZoom > 0 ? savedZoom : 1.0
+        let savedOuter = UserDefaults.standard.double(forKey: "kt_duo_zoom_outer")
+        self.outerPageZoom = savedOuter > 0 ? savedOuter : 1.0
 
-        let savedSafeArea = UserDefaults.standard.string(forKey: "kt_safe_area_mode") ?? SafeAreaMode.immersive.rawValue
+        let savedInner = UserDefaults.standard.double(forKey: "kt_duo_zoom_inner")
+        self.innerPageZoom = savedInner > 0 ? savedInner : 1.0
+
+        let savedSafeArea = UserDefaults.standard.string(forKey: "kt_duo_safe_area_mode") ?? SafeAreaMode.immersive.rawValue
         self.safeAreaMode = SafeAreaMode(rawValue: savedSafeArea) ?? .immersive
 
-        let savedOrientation = UserDefaults.standard.string(forKey: "kt_orientation_mode") ?? OrientationMode.landscape.rawValue
-        self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .landscape
+        let savedOrientation = UserDefaults.standard.string(forKey: "kt_duo_orientation_mode") ?? OrientationMode.auto.rawValue
+        self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
+    }
+
+    func updateGeometry(size: CGSize, horizontalSizeClass: UserInterfaceSizeClass?) {
+        let newState: DuoDisplayState
+        if horizontalSizeClass == .regular || min(size.width, size.height) >= 560 {
+            newState = .inner
+        } else {
+            newState = .outer
+        }
+
+        let sizeChanged = abs(currentWindowSize.width - size.width) > 1 || abs(currentWindowSize.height - size.height) > 1
+        let stateChanged = displayState != newState
+
+        currentWindowSize = size
+        if stateChanged {
+            displayState = newState
+        }
+
+        if sizeChanged || stateChanged {
+            applyCurrentZoom()
+            scheduleViewportReflow()
+        }
+    }
+
+    func applyCurrentZoom() {
+        guard let webView = webView else { return }
+        let target = activePageZoom
+        if abs(webView.pageZoom - target) > 0.001 {
+            webView.pageZoom = target
+        }
+    }
+
+    /// Synchronize WebGL canvas and responsive CSS layout after iPhone Duo fold/unfold/rotation
+    func scheduleViewportReflow() {
+        reflowWorkItemShort?.cancel()
+        reflowWorkItemLong?.cancel()
+
+        let syncJS = """
+        (function() {
+            window.scrollTo(0, 0);
+            window.dispatchEvent(new Event('resize'));
+            if (window.visualViewport) {
+                try { window.visualViewport.dispatchEvent(new Event('resize')); } catch (e) {}
+            }
+            requestAnimationFrame(function() {
+                window.dispatchEvent(new Event('resize'));
+            });
+        })();
+        """
+
+        let shortWork = DispatchWorkItem { [weak self] in
+            guard let webView = self?.webView else { return }
+            webView.scrollView.setContentOffset(.zero, animated: false)
+            webView.evaluateJavaScript(syncJS, completionHandler: nil)
+        }
+        let longWork = DispatchWorkItem { [weak self] in
+            guard let webView = self?.webView else { return }
+            webView.scrollView.setContentOffset(.zero, animated: false)
+            webView.evaluateJavaScript(syncJS, completionHandler: nil)
+        }
+
+        reflowWorkItemShort = shortWork
+        reflowWorkItemLong = longWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: shortWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: longWork)
     }
 
     func reload() {
@@ -104,15 +211,15 @@ struct GameWebView: UIViewRepresentable {
         // Bridge navigator.vibrate to native iOS Taptic Engine
         config.userContentController.add(context.coordinator, name: "ktHaptics")
 
-        // iPhone multi-device adaptation script:
-        // 1. Lock pinch-zoom via viewport meta while preserving viewport-fit=cover
-        // 2. Pad hub containers (.hub-herot, .hub-games) away from landscape Notch / Dynamic Island
-        // 3. Prevent .hub-rail .hub-hero top-heading overlap behind .hub-top on compact iPhone heights
-        // 4. Preserve game's own touch-action: none for dragV2 unit dragging
-        // 5. Shim navigator.vibrate -> native iOS haptics
-        let iphoneAdaptJS = """
+        // iPhone Duo foldable adaptation script:
+        // - Outer screen (5.4"): 466x678 (portrait) / 678x466 (landscape)
+        // - Inner screen (7.6"): 626x890 (portrait) / 890x626 (landscape)
+        // 1. Lock accidental pinch-zoom while keeping viewport-fit=cover
+        // 2. Pad hub edges & top speech bubble clear of camera cutouts / Dynamic Island on both displays
+        // 3. Preserve native touch-action: none for unit dragging & Apple Pencil (USB-C)
+        // 4. Shim navigator.vibrate to native iOS haptics
+        let iphoneDuoAdaptJS = """
         (function() {
-            // 1. Ensure viewport prevents accidental pinch-zoom on iPhone
             var vp = document.querySelector('meta[name="viewport"]');
             var desired = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover';
             if (vp) {
@@ -124,13 +231,16 @@ struct GameWebView: UIViewRepresentable {
                 if (document.head) document.head.appendChild(vp);
             }
 
-            // 2. Inject iPhone Notch / Dynamic Island & compact landscape CSS fixes
             var style = document.createElement('style');
-            style.id = 'kt-iphone-adapt';
+            style.id = 'kt-iphone-duo-adapt';
             style.innerHTML = `
                 html, body {
                     -webkit-touch-callout: none !important;
                     overscroll-behavior: none !important;
+                    width: 100% !important;
+                    height: 100% !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
                 }
                 *:not(input):not(textarea) {
                     -webkit-user-select: none !important;
@@ -141,26 +251,35 @@ struct GameWebView: UIViewRepresentable {
                     user-select: text !important;
                     font-size: 16px !important;
                 }
-                /* Prevent Hub left/right edges from colliding with iPhone Notch / Dynamic Island */
+                /* Safe-area protection for iPhone Duo outer & inner displays */
+                .hub-herot {
+                    padding-left: max(18px, env(safe-area-inset-left)) !important;
+                    padding-right: max(18px, env(safe-area-inset-right)) !important;
+                    box-sizing: border-box !important;
+                }
+                .hub-games {
+                    padding-left: max(18px, env(safe-area-inset-left)) !important;
+                    padding-right: max(18px, env(safe-area-inset-right)) !important;
+                    padding-bottom: max(18px, env(safe-area-inset-bottom)) !important;
+                    box-sizing: border-box !important;
+                }
+                /* Outer display landscape (678x466) compact height protection */
                 @media (orientation: landscape) and (max-height: 520px) {
-                    .hub-herot {
-                        padding-left: max(18px, env(safe-area-inset-left)) !important;
-                        padding-right: max(18px, env(safe-area-inset-right)) !important;
-                        box-sizing: border-box !important;
-                    }
-                    .hub-games {
-                        padding-left: max(18px, env(safe-area-inset-left)) !important;
-                        padding-right: max(18px, env(safe-area-inset-right)) !important;
-                        padding-bottom: max(18px, env(safe-area-inset-bottom)) !important;
-                        box-sizing: border-box !important;
-                    }
                     .hub-rail .hub-hero {
                         min-height: 290px !important;
-                        padding-top: 44px !important;
+                        padding-top: max(44px, env(safe-area-inset-top)) !important;
                         box-sizing: border-box !important;
                     }
                 }
-                /* Hide distracting thin scrollbars on iOS */
+                /* Inner display landscape (890x626, hub-rail): keep top speech bubble clear of camera cutout / status bar */
+                @media (orientation: landscape) and (min-height: 521px) and (max-width: 1099px) {
+                    .hub-rail .hub-top {
+                        padding-top: env(safe-area-inset-top) !important;
+                    }
+                    .hub-rail .hub-hero {
+                        padding-top: env(safe-area-inset-top) !important;
+                    }
+                }
                 .hub-scroll::-webkit-scrollbar,
                 .hub-dock::-webkit-scrollbar,
                 .avt-strip::-webkit-scrollbar {
@@ -173,7 +292,6 @@ struct GameWebView: UIViewRepresentable {
                 document.head.appendChild(style);
             }
 
-            // 3. Shim navigator.vibrate to native iOS Taptic Engine
             try {
                 Object.defineProperty(navigator, 'vibrate', {
                     configurable: true,
@@ -194,7 +312,7 @@ struct GameWebView: UIViewRepresentable {
         """
 
         let userScript = WKUserScript(
-            source: iphoneAdaptJS,
+            source: iphoneDuoAdaptJS,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: false
         )
@@ -207,7 +325,7 @@ struct GameWebView: UIViewRepresentable {
         webView.isOpaque = false
         webView.allowsLinkPreview = false
         webView.allowsBackForwardNavigationGestures = false
-        webView.pageZoom = viewModel.pageZoom
+        webView.pageZoom = viewModel.activePageZoom
 
         let bgColor = UIColor(red: 0.06, green: 0.08, blue: 0.14, alpha: 1.0)
         webView.backgroundColor = bgColor
@@ -237,8 +355,9 @@ struct GameWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        if abs(uiView.pageZoom - viewModel.pageZoom) > 0.001 {
-            uiView.pageZoom = viewModel.pageZoom
+        let targetZoom = viewModel.activePageZoom
+        if abs(uiView.pageZoom - targetZoom) > 0.001 {
+            uiView.pageZoom = targetZoom
         }
     }
 
@@ -267,12 +386,10 @@ struct GameWebView: UIViewRepresentable {
             }
         }
 
-        // Disable UIScrollView pinch zooming
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
             return nil
         }
 
-        // Handle native iOS haptics bridged from navigator.vibrate
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.name == "ktHaptics" else { return }
             let ms = (message.body as? NSNumber)?.intValue ?? 10
@@ -299,7 +416,8 @@ struct GameWebView: UIViewRepresentable {
                 self.viewModel.isLoading = false
                 self.viewModel.hasLoadedOnce = true
                 self.viewModel.errorMessage = nil
-                webView.pageZoom = self.viewModel.pageZoom
+                self.viewModel.applyCurrentZoom()
+                self.viewModel.scheduleViewportReflow()
             }
         }
 

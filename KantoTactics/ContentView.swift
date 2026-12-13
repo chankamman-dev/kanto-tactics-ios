@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var viewModel = WebViewModel()
     @State private var showMenu = false
 
@@ -9,33 +10,43 @@ struct ContentView: View {
     private let zoomOptions: [(label: String, value: Double)] = [
         ("85%", 0.85),
         ("92%", 0.92),
-        ("100%", 1.0)
+        ("100%", 1.0),
+        ("110%", 1.1)
     ]
 
     var body: some View {
-        ZStack {
-            backgroundColor
-                .ignoresSafeArea()
+        GeometryReader { proxy in
+            ZStack {
+                backgroundColor
+                    .ignoresSafeArea()
 
-            webViewLayer
+                webViewLayer
 
-            if viewModel.isLoading && !viewModel.hasLoadedOnce {
-                loadingOverlay
+                if viewModel.isLoading && !viewModel.hasLoadedOnce {
+                    loadingOverlay
+                }
+
+                if let errorMessage = viewModel.errorMessage {
+                    errorOverlay(message: errorMessage)
+                }
+
+                floatingControls
             }
-
-            if let errorMessage = viewModel.errorMessage {
-                errorOverlay(message: errorMessage)
+            .onAppear {
+                UIApplication.shared.isIdleTimerDisabled = true
+                AppDelegate.applyOrientation(viewModel.orientationMode)
+                viewModel.updateGeometry(size: proxy.size, horizontalSizeClass: horizontalSizeClass)
             }
-
-            floatingControls
+            .onChange(of: proxy.size) { newSize in
+                viewModel.updateGeometry(size: newSize, horizontalSizeClass: horizontalSizeClass)
+            }
+            .onChange(of: horizontalSizeClass) { newClass in
+                viewModel.updateGeometry(size: proxy.size, horizontalSizeClass: newClass)
+            }
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .defersSystemGestures(on: .all)
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            AppDelegate.applyOrientation(viewModel.orientationMode)
-        }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -48,7 +59,6 @@ struct ContentView: View {
                 .ignoresSafeArea()
         } else {
             GameWebView(viewModel: viewModel)
-                .ignoresSafeArea(.container, edges: [.top, .bottom])
         }
     }
 
@@ -140,7 +150,7 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.8))
+                        .foregroundColor(.white.opacity(0.82))
                         .frame(width: 30, height: 30)
                         .background(Color.black.opacity(0.38))
                         .clipShape(Circle())
@@ -158,9 +168,14 @@ struct ContentView: View {
     private var settingsPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("iPhone 适配与控制")
-                    .font(.caption.bold())
-                    .foregroundColor(.white)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("iPhone Duo 折叠适配")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                    Text("\(viewModel.displayState.label) · \(Int(viewModel.currentWindowSize.width))×\(Int(viewModel.currentWindowSize.height))")
+                        .font(.caption2)
+                        .foregroundColor(.cyan.opacity(0.9))
+                }
                 Spacer()
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { showMenu = false }
@@ -177,6 +192,10 @@ struct ContentView: View {
                     viewModel.reload()
                     showMenu = false
                 }
+                quickActionButton("重排画面", icon: "arrow.up.left.and.arrow.down.right") {
+                    viewModel.scheduleViewportReflow()
+                    showMenu = false
+                }
                 quickActionButton("主页", icon: "house") {
                     viewModel.goHome()
                     showMenu = false
@@ -189,16 +208,16 @@ struct ContentView: View {
 
             Divider().background(Color.white.opacity(0.2))
 
-            // Zoom control for different iPhone screen sizes
+            // Independent per-screen zoom (Outer vs Inner remembered separately!)
             VStack(alignment: .leading, spacing: 6) {
-                Text("画面缩放（小屏 iPhone 推荐 85% / 92%）")
+                Text("当前屏幕缩放（外屏 / 内屏独立记忆）")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
                 HStack(spacing: 6) {
                     ForEach(zoomOptions, id: \.value) { option in
-                        let selected = abs(viewModel.pageZoom - option.value) < 0.01
+                        let selected = abs(viewModel.activePageZoom - option.value) < 0.01
                         Button {
-                            viewModel.pageZoom = option.value
+                            viewModel.activePageZoom = option.value
                         } label: {
                             Text(option.label)
                                 .font(.caption2.bold())
@@ -212,9 +231,9 @@ struct ContentView: View {
                 }
             }
 
-            // Notch / Dynamic Island Safe Area mode
+            // Safe area / cutout mode
             VStack(alignment: .leading, spacing: 6) {
-                Text("刘海 / 灵动岛避让")
+                Text("挖孔 / 安全区模式")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
                 HStack(spacing: 6) {
@@ -235,9 +254,9 @@ struct ContentView: View {
                 }
             }
 
-            // Orientation lock toggle
+            // Orientation control
             VStack(alignment: .leading, spacing: 6) {
-                Text("屏幕方向")
+                Text("屏幕方向（推荐全方向自适应）")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
                 HStack(spacing: 6) {
@@ -259,7 +278,7 @@ struct ContentView: View {
             }
         }
         .padding(14)
-        .frame(width: 268)
+        .frame(width: 288)
         .background(.ultraThinMaterial)
         .background(Color.black.opacity(0.55))
         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -277,6 +296,8 @@ struct ContentView: View {
                     .font(.system(size: 13, weight: .semibold))
                 Text(title)
                     .font(.caption2.bold())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .foregroundColor(.white)
             .frame(maxWidth: .infinity)

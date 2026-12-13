@@ -2,28 +2,31 @@ import SwiftUI
 import UIKit
 
 enum OrientationMode: String, CaseIterable {
-    case landscape = "landscape"
     case auto = "auto"
+    case landscape = "landscape"
+    case portrait = "portrait"
 
     var mask: UIInterfaceOrientationMask {
         switch self {
+        case .auto: return .all
         case .landscape: return .landscape
-        case .auto: return .allButUpsideDown
+        case .portrait: return .portrait
         }
     }
 
     var label: String {
         switch self {
+        case .auto: return "全方向自适应"
         case .landscape: return "锁定横屏"
-        case .auto: return "自动旋转"
+        case .portrait: return "锁定竖屏"
         }
     }
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
     static var orientationLock: UIInterfaceOrientationMask = {
-        let saved = UserDefaults.standard.string(forKey: "kt_orientation_mode") ?? OrientationMode.landscape.rawValue
-        return (OrientationMode(rawValue: saved) ?? .landscape).mask
+        let saved = UserDefaults.standard.string(forKey: "kt_duo_orientation_mode") ?? OrientationMode.auto.rawValue
+        return (OrientationMode(rawValue: saved) ?? .auto).mask
     }()
 
     func application(
@@ -34,7 +37,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     static func applyOrientation(_ mode: OrientationMode) {
-        UserDefaults.standard.set(mode.rawValue, forKey: "kt_orientation_mode")
+        UserDefaults.standard.set(mode.rawValue, forKey: "kt_duo_orientation_mode")
         orientationLock = mode.mask
 
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
