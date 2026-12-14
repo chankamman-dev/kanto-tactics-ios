@@ -49,20 +49,48 @@ jobs:
           curl -sfSL --retry 2 --max-time 25 https://raw.githubusercontent.com/ChrisThoma/devicehubctl/698df0560293cdb16023b2e3d8a0039d6d347e31/Sources/devicehubctl/main.swift -o "$RUNNER_TEMP/main.swift"
           test "$(git hash-object "$RUNNER_TEMP/main.swift")" = 6fe22bdd46b64ba4a57a1286154a0437ce531b68
           xcrun --sdk macosx swiftc "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/ctl"
-      - name: Boot iPhone Duo
-        timeout-minutes: 4
+      - name: Pack the simulator build separately
         run: |
+          mkdir -p build/Sim
+          cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/KantoTactics.app build/Sim/
+          cp "$RUNNER_TEMP/ctl" build/Sim/
+          codesign --force --sign - build/Sim/KantoTactics.app
+          tar -czf build/sim.tar.gz -C build/Sim .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sim-test-input
+          path: build/sim.tar.gz
+          retention-days: 1
+  simulator:
+    needs: build-ipa
+    runs-on: xcode-27
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: sim-test-input
+      - name: Prepare Duo simulator
+        run: |
+          latest=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
+          sudo xcode-select -s "$latest/Contents/Developer"
+          tar -xzf sim.tar.gz -C "$RUNNER_TEMP"
+          xcrun simctl list runtimes | grep iOS
           xcrun simctl list devices available | grep Duo
-          device=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone Duo/{id=$2} END {print id}')
+          device=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone Duo/ && !id {id=$2} END {print id}')
           test -n "$device"
           echo "DUO_ID=$device" >> "$GITHUB_ENV"
-          xcrun simctl bootstatus "$device" -b
+      - name: Boot iPhone Duo
+        timeout-minutes: 5
+        run: xcrun simctl bootstatus "$DUO_ID" -b
       - name: Install simulator build
-        timeout-minutes: 2
-        run: xcrun simctl install "$DUO_ID" build/DerivedData/Build/Products/Debug-iphonesimulator/KantoTactics.app
+        timeout-minutes: 4
+        run: xcrun simctl install "$DUO_ID" "$RUNNER_TEMP/KantoTactics.app"
       - name: Check WebKit and Duo transitions
         run: bash Tests/simulator.sh
-        timeout-minutes: 7
+        timeout-minutes: 8
       - uses: actions/upload-artifact@v4
         if: always()
         with:
