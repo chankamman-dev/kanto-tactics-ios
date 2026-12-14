@@ -28,7 +28,7 @@
       width:auto!important; top:calc(8px + var(--kt-t))!important;
     }
     html[data-duo-edge][data-layout="portrait"] .app .topbar .pln-chip { translate:0 -10px; }
-    html[data-duo-edge][data-layout="portrait"] .app .topbar .rtrack { translate:var(--kt-track-dx) 0; }
+    html[data-duo-edge][data-layout="portrait"] .app .st-bar { translate:var(--kt-track-dx) 0!important; }
     html[data-duo-edge][data-layout="portrait"] .app .bottom {
       bottom:calc(8px + var(--kt-home))!important;
       width:calc(100vw - 36px)!important; max-width:calc(100vw - 36px)!important;
