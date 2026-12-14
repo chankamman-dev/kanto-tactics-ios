@@ -54,13 +54,16 @@ import Network
                     fetch('/?connectivity='+Date.now(),{cache:'no-store'}).then(()=>window.__probeNet='up',()=>window.__probeNet='down')
                   }
                   return JSON.stringify({w:innerWidth,h:innerHeight,resize:!!window.__duoResize,session:window.__testToken,
-                    stage:root.dataset.layout,net:window.__probeNet,hub:rect('.hub'),scene:rect('.scene'),shop:rect('.shop'),gear:rect('.gear'),
+                    stage:root.dataset.layout,edge:root.dataset.duoEdge,net:window.__probeNet,hub:rect('.hub'),scene:rect('.scene'),shop:rect('.shop'),gear:rect('.gear'),
+                    hubGear:rect('.hub-gear'),cuts:window.__ktMetrics?.cuts,
                     start:rect('.ahk3-slot'),buttons:document.querySelectorAll('button').length,
                     fixture:root.dataset.ready,localCount:root.dataset.count,taps:root.dataset.taps});
                 })()
                 """
                 host.web.evaluateJavaScript(js) { value, _ in
+                    let f = host.web.frame
                     let status: [String:Any] = ["window":[Int(l.size.width),Int(l.size.height)],"pose":l.pose.rawValue,
+                        "web":[f.minX,f.minY,f.width,f.height].map { Int($0.rounded()) },
                         "z":l.zoom, "rect":[l.play.minX,l.play.minY,l.play.width,l.play.height],
                         "fold":l.freePane != nil,"loading":model.isLoading,"failed":model.errorMessage != nil,
                         "source":model.mode.rawValue,"page":value as? String ?? "{}"]

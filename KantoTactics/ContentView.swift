@@ -20,7 +20,7 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { geo in
             let layout = model.layout
-            let play = layout.play.isEmpty ? CGRect(origin: .zero, size: geo.size) : layout.play
+            let play = layout.controls.isEmpty ? CGRect(origin: .zero, size: geo.size) : layout.controls
             let panel = layout.freePane ?? play
             ZStack {
                 dark
@@ -46,7 +46,7 @@ struct ContentView: View {
                         .overlay(RoundedRectangle(cornerRadius: 25).stroke(.white.opacity(0.14)))
                         .position(x: panel.midX, y: panel.midY)
                 } else {
-                    handle(play, dock: layout.dock)
+                    handle(layout.play.isEmpty ? play : layout.handleArea, dock: layout.dock)
                 }
             }
         }
@@ -89,16 +89,23 @@ struct ContentView: View {
     }
 
     private func handle(_ area: CGRect, dock: CGRect?) -> some View {
-        let natural = CGPoint(x: left ? area.minX+22 : area.maxX-22,
-                              y: max(area.minY+25, min(area.maxY-25, area.minY+area.height*ratio)))
-        let center = !moved && dock != nil ? CGPoint(x: dock!.midX, y: dock!.midY) : natural
+        let layout = model.layout
+        let edge = layout.edgeToEdge
+        let fraction = !moved && edge ? (layout.pose == .outerLandscape ? 0.51 : 0.24) : ratio
+        let onLeft = left && (moved || !edge)
+        let natural = CGPoint(x: onLeft ? area.minX+22 : area.maxX-22,
+                              y: max(area.minY+25, min(area.maxY-25, area.minY+area.height*fraction)))
+        let center = !moved && dock != nil ? CGPoint(x: dock!.midX, y: dock!.midY) : layout.anchor(natural)
         let dragged = offset != .zero
         let x = min(area.maxX-22, max(area.minX+22, center.x + offset.width))
         let y = min(area.maxY-22, max(area.minY+22, center.y + offset.height))
-        return Image(systemName: "slider.horizontal.3")
+        return Image(systemName: edge ? "ellipsis" : "slider.horizontal.3")
             .font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
-            .frame(width: 31, height: 31).background(.black.opacity(0.56), in: Circle())
-            .overlay(Circle().stroke(.white.opacity(0.35)))
+            .rotationEffect(.degrees(edge ? 90 : 0))
+            .frame(width: edge ? 19 : 31, height: edge ? 36 : 31)
+            .background(.black.opacity(edge ? 0.38 : 0.56), in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.35)))
+            .offset(x: edge && !dragged ? (onLeft ? -11 : 11) : 0)
             .frame(width: 44, height: 44).contentShape(Rectangle())
             .accessibilityLabel("游戏设置").accessibilityAddTraits(.isButton)
             .accessibilityAction { showMenu = true }
@@ -172,7 +179,7 @@ struct ContentView: View {
                     }
                     heading("当前布局缩放  ·  \(Int((layout.zoom*100).rounded()))%")
                     HStack(spacing: 4) {
-                        ForEach([0,0.82,0.90,1,1.08], id: \.self) { z in
+                        ForEach(pose == .outerLandscape ? [0.0,0.90,0.95,1,1.08] : [0.0,0.82,0.90,1,1.08], id: \.self) { z in
                             option(z == 0 ? "自动" : "\(Int((z*100).rounded()))%", model.preferred(pose) == z) { model.setZoom(z) }
                         }
                     }
@@ -183,7 +190,7 @@ struct ContentView: View {
                         }
                     }
                     if pose == .outerPortrait {
-                        heading("顶部额外留白")
+                        heading("顶部控件下移")
                         HStack(spacing: 5) {
                             ForEach([0.0,10,24], id: \.self) { pad in
                                 option("+\(Int(pad)) pt", model.extra == pad) { model.extra = pad }

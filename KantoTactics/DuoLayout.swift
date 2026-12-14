@@ -25,6 +25,11 @@ enum Pose: String, CaseIterable {
 struct DuoLayout: Equatable {
     let size: CGSize
     let play: CGRect
+    let controls: CGRect
+    let edgeToEdge: Bool
+    let occlusions: [CGRect]
+    let home: CGFloat
+    let top: CGFloat
     let freePane: CGRect?
     let dock: CGRect?
     let pose: Pose
@@ -36,9 +41,17 @@ struct DuoLayout: Equatable {
          alternate: Bool = false, extraTop: CGFloat = 0, preferred: CGFloat = 0) {
         self.size = size
         pose = Pose(size)
+        let window = CGRect(origin: .zero, size: size)
+        let visible = cameras.map { $0.intersection(window) }.filter { !$0.isNull && !$0.isEmpty }
+        occlusions = visible
+        edgeToEdge = pose.compact && !folds.contains(where: { $0.intersects(window) })
+        let corner = visible.contains { $0.minX >= window.midX || $0.maxX <= window.midX }
+        let homeInset = max(0,window.maxY - safe.maxY)
+        home = edgeToEdge ? (corner ? min(34,homeInset) : homeInset) : 0
+        top = edgeToEdge ? (corner ? 0 : max(0, safe.minY)) + (pose == .outerPortrait ? extraTop : 0) : 0
         var area = safe
-        for camera in cameras {
-            let cut = area.intersection(camera.insetBy(dx: -3, dy: -3))
+        for camera in visible {
+            let cut = area.intersection(camera.insetBy(dx: -1, dy: -1))
             guard !cut.isNull, !cut.isEmpty else { continue }
             let options = [
                 CGRect(x: area.minX, y: cut.maxY, width: area.width, height: area.maxY - cut.maxY),
@@ -75,9 +88,11 @@ struct DuoLayout: Equatable {
             }
             break
         }
-        play = area
+        controls = area
+        // A corner camera constrains buttons, never the field of view of the board.
+        play = edgeToEdge ? window : area
         freePane = spare
-        // Locate the settings control outside the board whenever the camera margin allows it.
+        // Only the non-immersive layouts can have unused margins.
         var anchor: CGRect?
         let positions = [
             CGPoint(x: area.maxX - 44, y: area.minY - 46),
@@ -86,7 +101,7 @@ struct DuoLayout: Equatable {
             CGPoint(x: area.minX - 46, y: area.midY - 22)
         ]
         let bounds = CGRect(origin: .zero, size: size).insetBy(dx: 2, dy: 2)
-        for origin in positions where spare == nil {
+        for origin in positions where spare == nil && !edgeToEdge {
             let slot = CGRect(origin: origin, size: CGSize(width: 44, height: 44))
             if bounds.contains(slot) && !(cameras + folds).contains(where: { $0.insetBy(dx: -4, dy: -4).intersects(slot) }) {
                 anchor = slot
@@ -94,8 +109,45 @@ struct DuoLayout: Equatable {
             }
         }
         dock = anchor
-        let portrait = area.width <= area.height
-        let fit = min(1, area.width / (portrait ? 365 : 615), area.height / (portrait ? 630 : 424))
-        zoom = preferred > 0 ? min(1.12, max(0.75, preferred)) : max(0.70, floor(fit * 100) / 100)
+        let portrait = play.width <= play.height
+        let fit = min(1, play.width / (portrait ? 365 : 615), play.height / (portrait ? 630 : 424))
+        let desired = preferred > 0 ? min(1.12, max(0.75, preferred)) : max(0.70, floor(fit * 100) / 100)
+        // At 82% the outer landscape page crosses the site's desktop breakpoint.
+        zoom = pose == .outerLandscape && edgeToEdge ? max(0.90, desired) : desired
+    }
+
+    // CSS pixels, measured in the untransformed WebView. The same values are used
+    // for the initial navigation, zoom, fold, and left-to-right landscape changes.
+    var viewportScript: String {
+        let regions = occlusions.map { r in
+            [(r.minX - play.minX)/zoom, (r.minY - play.minY)/zoom,
+             (r.maxX - play.minX)/zoom, (r.maxY - play.minY)/zoom].map { Double($0) }
+        }
+        let values: [String: Any] = ["edge": edgeToEdge, "cuts": regions,
+            "top": Double(top/zoom), "bottom": Double(home/zoom), "pose": pose.rawValue]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: values) else { return "false" }
+        return "window.__ktMetrics=\(String(decoding: bytes, as: UTF8.self));window.__duoResize?.(window.__ktMetrics);true"
+    }
+
+    var handleArea: CGRect {
+        guard edgeToEdge else { return controls }
+        return CGRect(x: 0, y: top, width: size.width, height: max(0, size.height-top-home))
+    }
+    func anchor(_ point: CGPoint) -> CGPoint {
+        guard edgeToEdge else { return point }
+        let area = handleArea
+        var center = point
+        for cut in occlusions {
+            let avoid = cut.insetBy(dx: -24, dy: -24)
+            if avoid.contains(center) {
+                let options = [avoid.minY, avoid.maxY].filter { $0 >= area.minY+22 && $0 <= area.maxY-22 }
+                if let y = options.min(by: { abs($0-point.y) < abs($1-point.y) }) {
+                    center.y = y
+                } else {
+                    center.x = point.x < area.midX ? area.maxX-22 : area.minX+22
+                }
+            }
+        }
+        return center
     }
 }

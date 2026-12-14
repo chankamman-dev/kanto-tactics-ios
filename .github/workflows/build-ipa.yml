@@ -88,7 +88,12 @@ jobs:
       - name: Install simulator build
         timeout-minutes: 4
         run: xcrun simctl install "$DUO_ID" "$RUNNER_TEMP/KantoTactics.app"
+      - name: Check the outer display in both orientations
+        if: github.event_name == 'push'
+        run: bash Tests/outer.sh
+        timeout-minutes: 9
       - name: Check WebKit and Duo transitions
+        if: github.event_name == 'workflow_dispatch'
         run: bash Tests/simulator.sh
         timeout-minutes: 8
       - uses: actions/upload-artifact@v4

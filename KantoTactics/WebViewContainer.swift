@@ -62,8 +62,9 @@ import Network
     func preferred(_ pose: Pose) -> Double {
         let defaults = UserDefaults.standard
         let key = "kt_zoom_" + pose.rawValue
-        if defaults.object(forKey: key) != nil { return defaults.double(forKey: key) }
-        return defaults.double(forKey: pose.compact ? "kt_duo_zoom_outer" : "kt_duo_zoom_inner")
+        let saved = defaults.double(forKey: defaults.object(forKey: key) != nil ? key :
+            (pose.compact ? "kt_duo_zoom_outer" : "kt_duo_zoom_inner"))
+        return pose == .outerLandscape && saved > 0 ? max(0.9, saved) : saved
     }
     func setZoom(_ zoom: Double) {
         UserDefaults.standard.set(zoom, forKey: "kt_zoom_" + layout.pose.rawValue)
@@ -74,7 +75,8 @@ import Network
     func refreshViewport() {
         reflow?.cancel()
         let job = DispatchWorkItem { [weak self] in
-            self?.host?.web.evaluateJavaScript("window.__duoResize?.(); true", completionHandler: nil)
+            guard let host = self?.host else { return }
+            host.syncViewport()
         }
         reflow = job
         DispatchQueue.main.asyncAfter(deadline: .now()+0.085, execute: job)
@@ -160,9 +162,20 @@ import Network
     }
 }
 
+// The game mirrors either side inset onto both edges. Route corner occlusions
+// to the HUD instead, retaining the real home indicator and any top inset.
+final class FieldWebView: WKWebView {
+    var fieldInsets: UIEdgeInsets? {
+        didSet {
+            if oldValue != fieldInsets { safeAreaInsetsDidChange() }
+        }
+    }
+    override var safeAreaInsets: UIEdgeInsets { fieldInsets ?? super.safeAreaInsets }
+}
+
 // Native bounds represent the CSS viewport. Uniform scaling also transforms hit testing.
 final class GameSurface: UIView {
-    let web: WKWebView
+    let web: FieldWebView
     let scheme = LocalScheme()
     weak var model: WebViewModel?
     var initialLoad = true
@@ -183,7 +196,7 @@ final class GameSurface: UIView {
         #if targetEnvironment(simulator)
         Probe.prepare(config)
         #endif
-        web = WKWebView(frame: .zero, configuration: config)
+        web = FieldWebView(frame: .zero, configuration: config)
         self.model = model
         super.init(frame: .zero)
         clipsToBounds = true
@@ -207,6 +220,11 @@ final class GameSurface: UIView {
         #endif
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    func syncViewport() {
+        guard !last.play.isEmpty else { return }
+        web.evaluateJavaScript(last.viewportScript, completionHandler: nil)
+    }
 
     override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
@@ -235,6 +253,9 @@ final class GameSurface: UIView {
             web.bounds = CGRect(x: 0, y: 0, width: rect.width/z, height: rect.height/z)
             web.center = CGPoint(x: rect.midX, y: rect.midY)
             web.transform = CGAffineTransform(scaleX: z, y: z)
+            web.fieldInsets = layout.edgeToEdge
+                ? UIEdgeInsets(top: layout.top/z, left: 0, bottom: layout.home/z, right: 0)
+                : nil
         }
         DispatchQueue.main.async { [weak self] in
             guard self?.last == layout else { return }
@@ -273,6 +294,9 @@ struct GameWebView: UIViewRepresentable {
             guard message.frameInfo.isMainFrame, now - lastHaptic > 0.05 else { return }
             lastHaptic = now
             feedback.impactOccurred(intensity: (message.body as? Int ?? 10) >= 25 ? 1 : 0.55)
+        }
+        func webView(_ web: WKWebView, didCommit navigation: WKNavigation!) {
+            viewModel.host?.syncViewport()
         }
         func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) { viewModel.finished() }
         func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { viewModel.failed(error) }

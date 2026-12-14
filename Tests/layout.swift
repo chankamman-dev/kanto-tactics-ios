@@ -16,12 +16,46 @@ import Foundation
                     for alt in [false,true] {
                         for z in [0.0,0.82,0.94,1.0,1.08] {
                             let layout = DuoLayout(size: size, safe: safe, cameras: [cam], folds: fold, alternate: alt, preferred: z)
-                            precondition(layout.pose == pose && safe.contains(layout.play))
-                            precondition(!layout.play.intersects(cam))
+                            precondition(layout.pose == pose && safe.contains(layout.controls))
+                            precondition(!layout.controls.intersects(cam))
+                            precondition(layout.edgeToEdge == (pose.compact && fold.isEmpty))
+                            if layout.edgeToEdge {
+                                precondition(layout.play == bounds)
+                            } else { precondition(layout.play == layout.controls) }
                             precondition(!fold.contains(where: { $0.intersects(layout.play) }))
                             if let dock = layout.dock { precondition(!dock.intersects(cam) && !dock.intersects(layout.play)) }
                             if let pane = layout.freePane { precondition(!pane.intersects(layout.play)) }
                             precondition(layout.zoom >= 0.70 && layout.zoom <= 1.12)
+                            count += 1
+                        }
+                    }
+                }
+            }
+        }
+        // Regressions from both the 466 x 678 simulator and the taller device screenshots.
+        for height in [678.0,692.0] {
+            for portrait in [false,true] {
+                let size = portrait ? CGSize(width: 466,height: height) : CGSize(width: height,height: 466)
+                let bounds = CGRect(origin: .zero,size: size)
+                for right in [true,false] {
+                    let x = right ? size.width-84 : 0
+                    let y = right && !portrait ? size.height-124 : 0
+                    let safe = CGRect(x: right ? 0 : 84,y: 0,width: size.width-84,height: size.height-34)
+                    let camera = CGRect(x: x,y: y,width: 84,height: 124)
+                    for zoom in [0.0,0.82,0.9,1.0,1.08] {
+                        for extra in [0.0,10.0,24.0] {
+                            let result = DuoLayout(size: size,safe: safe,cameras:[camera],extraTop:extra,preferred:zoom)
+                            precondition(result.play == bounds && result.controls == result.controls.intersection(safe))
+                            precondition(result.home == 34 && result.occlusions == [camera])
+                            precondition(result.dock == nil && result.viewportScript.contains("\"edge\":true"))
+                            for x in [22.0,size.width-22] {
+                                for y in [result.top+24,size.height/2,size.height-58] {
+                                    let c = result.anchor(CGPoint(x:x,y:y))
+                                    precondition(!camera.intersects(CGRect(x:c.x-22,y:c.y-22,width:44,height:44)))
+                                    let css = CGPoint(x:c.x/result.zoom,y:c.y/result.zoom)
+                                    precondition(hypot(css.x*result.zoom-c.x,css.y*result.zoom-c.y) < 0.001)
+                                }
+                            }
                             count += 1
                         }
                     }
