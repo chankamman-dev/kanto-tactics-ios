@@ -43,9 +43,26 @@ jobs:
           build/geometry
       - name: Build for Simulator
         run: bash Tests/build.sh iphonesimulator Debug
+      - name: Compile host-only simulator control
+        timeout-minutes: 2
+        run: |
+          curl -sfSL --retry 2 --max-time 25 https://raw.githubusercontent.com/ChrisThoma/devicehubctl/698df0560293cdb16023b2e3d8a0039d6d347e31/Sources/devicehubctl/main.swift -o "$RUNNER_TEMP/main.swift"
+          test "$(git hash-object "$RUNNER_TEMP/main.swift")" = 6fe22bdd46b64ba4a57a1286154a0437ce531b68
+          xcrun --sdk macosx swiftc "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/ctl"
+      - name: Boot iPhone Duo
+        timeout-minutes: 4
+        run: |
+          xcrun simctl list devices available | grep Duo
+          device=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone Duo/{id=$2} END {print id}')
+          test -n "$device"
+          echo "DUO_ID=$device" >> "$GITHUB_ENV"
+          xcrun simctl bootstatus "$device" -b
+      - name: Install simulator build
+        timeout-minutes: 2
+        run: xcrun simctl install "$DUO_ID" build/DerivedData/Build/Products/Debug-iphonesimulator/KantoTactics.app
       - name: Check WebKit and Duo transitions
         run: bash Tests/simulator.sh
-        timeout-minutes: 10
+        timeout-minutes: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
