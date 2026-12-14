@@ -35,16 +35,25 @@ sweep(){
   "$ctl" "$device" hinge "$1" 1
   sleep 2
 }
+rotate(){
+  echo "$1" > "$dir/rotate.txt"
+  sleep 3
+}
 sweep 0
 launch
-for n in {1..30}; do
-  grep -q 'ahk3\|portrait\|landscape\|desktop' "$dir/status.json" && break
+for n in {1..20}; do
+  grep -Eq 'portrait|landscape|desktop' "$dir/status.json" && break
   sleep 1
 done
 sleep 5
 record site
+rotate landscape
+record site-outer-landscape
 sweep 180
 record site-open
+rotate portrait
+record site-inner-portrait
+rotate auto
 sweep 0
 record site-close
 xcrun simctl terminate "$device" "$bundle" || true
@@ -56,20 +65,18 @@ launch --fixture
 snap local 1
 "$ctl" "$device" touch 0.5 0.5 || true
 record touched
+rotate landscape
+snap outerTurn 1
+rotate auto
 sweep 180
 snap open 3
+rotate portrait
+snap innerTurn 3
+rotate auto
 sweep 118
 snap book 3
 sweep 0
 snap closed 1
-for key in outerTurn innerTurn; do
-  if [[ "$key" == "innerTurn" ]]; then sweep 180; else sweep 0; fi
-  if "$ctl" "$device" rotate; then
-    if [[ "$key" == "innerTurn" ]]; then snap "$key" 3; else snap "$key" 1; fi
-    "$ctl" "$device" rotate 3 || true
-  fi
-done
-sweep 0
 launch --fixture --panel
 snap panel 1
 sweep 180

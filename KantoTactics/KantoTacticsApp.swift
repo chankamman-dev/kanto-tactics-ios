@@ -40,12 +40,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         UserDefaults.standard.set(mode.rawValue, forKey: "kt_duo_orientation_mode")
         orientationLock = mode.mask
 
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
         if #available(iOS 16.0, *) {
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mode.mask)) { _ in }
             for window in scene.windows {
                 window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mode.mask)) { _ in }
         }
     }
 }

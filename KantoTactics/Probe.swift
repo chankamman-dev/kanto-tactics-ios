@@ -37,6 +37,12 @@ import Network
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak surface] timer in
             DispatchQueue.main.async {
                 guard let host = surface, let model = host.model else { return }
+                let file = documents.appendingPathComponent("rotate.txt")
+                if let value = try? String(contentsOf: file, encoding: .utf8),
+                   let mode = OrientationMode(rawValue: value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    try? FileManager.default.removeItem(at: file)
+                    model.orientationMode = mode
+                }
                 let l = model.layout
                 let js = """
                 (() => {

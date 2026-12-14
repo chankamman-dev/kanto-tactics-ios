@@ -1,22 +1,29 @@
-# Kanto Tactics iOS App (iPhone Duo 折叠屏原生适配版)
+# Kanto Tactics · iPhone Duo
 
-将网页版宝可梦自走棋 [Kanto Tactics](https://einoow.com/kanto-tactics) 封装为原生 SwiftUI (`WKWebView`) iOS 应用，使用 **Xcode 27 / iOS 27.1+ SDK** 云端自动构建未签名 `.ipa`，专为 **iPhone Duo** 折叠屏（5.4" 外屏 + 7.6" 内屏）深度优化。
+这个非官方 iOS 客户端通过 WKWebView 打开 [Einoow 的游戏页面](https://einoow.com/kanto-tactics)。仓库与 IPA 不含游戏本体、下载器、用户存档或签名证书。首次打开官方游戏需要网络。
 
-## iPhone Duo 核心适配特性
+## 断网前后
 
-- **Xcode 27 / iOS 27.1+ SDK 编译**：彻底告别旧版 SDK 在 7.6 英寸内屏上的黑边兼容模式，原生无黑边铺满展开大屏。
-- **原生动态窗口与折叠连续性**：移除已废弃的 `UIRequiresFullScreen`，完整声明 `UIApplicationSceneManifest` 与全四方向支持，支持外屏折叠（`466×678`）↔ 内屏展开（`626×890` / `890×626`）及 Split View 无缝动态切换。
-- **开合自动重排防黑屏**：监听窗口几何尺寸与 `horizontalSizeClass` 变化，防抖同步 WebGL 画布 `resize`，解决折叠/展开瞬间画布短暂白/黑屏或按钮错位问题。
-- **外屏 / 内屏独立缩放记忆**：自动识别「外屏 / 紧凑」与「内屏展开」状态，各自独立记住你的最佳缩放比例（`85%` / `92%` / `100%` / `110%`）。
-- **挖孔 / 灵动岛安全区保护**：智能避让内/外屏摄像头挖孔与安全区，支持一键切换「原生铺满避让」与「安全区边框」。
-- **原生游戏手感**：禁用误触双指缩放与长按预览、边缘手势二次确认防误退桌面、原生 Taptic Engine 拖拽震动反馈、支持 Apple Pencil (USB-C)、屏幕常亮与 Cookie/LocalStorage 存档持久化。
+- **官方游戏**直接打开作者的游戏入口。打开单人对局后，断网、折叠、旋转和切回前台都不会主动刷新页面。系统清理 WebKit 进程或游戏自身需要网络时，进度仍可能中断。
+- **尝试缓存**使用 WebKit 已有的浏览缓存请求入口页。检测到无网络或首次连接失败时会自动尝试。缓存由系统管理，可能被清理或缺少关卡、声音及其他素材。这项功能无法保证离线冷启动。
+- **导入**支持自备、可信、可离线运行的静态网页目录。在“文件”里解压后选择直接包含 `index.html` 的目录。导入过程在设备上完成，下次启动优先打开本地版本。切换回“官方游戏”可回到原网站。导入会替换之前的本地资源，请保留源目录。
+- 本地目录使用独立的 `ktlocal://game` 来源，仅供同一个游戏的可信版本使用。与官网的 Cookie、localStorage 和 IndexedDB 分离。两者不自动迁移或合并存档。联机匹配、排行榜和云同步依赖服务端。
 
-## 云端打包 `.ipa`
+## 屏幕与操作
 
-1. 推送代码到 GitHub，触发 `.github/workflows/build-ipa.yml`（运行于 `xcode-27` Apple Silicon 跑道）。
-2. 在 **Actions -> Build iOS IPA -> Artifacts** 下载 `KantoTactics-iOS-IPA.zip` 并解压得到 `KantoTactics.ipa`。
+- 根据窗口、四边安全区和 iOS 27.1 起的遮挡与折叠区域计算可玩范围。折叠时若两侧空间足够，可将游戏与控制面板分开，并用“换边”交换位置。
+- 外屏竖向、外屏横向、内屏竖向和内屏横向分别记忆缩放。分屏时按当前可用窗口归类。默认自动缩放，旧版自定义缩放会沿用到对应屏幕。
+- 点悬浮按钮打开设置，拖动可贴边。使用“重排”可通知游戏重新计算棋盘，不会重载网页。“归位”恢复按钮默认位置。重载、切换来源或清缓存前请确认当前对局已保存。
+- 对游戏页面的工具栏布局调整取决于作者网页的 DOM 结构。作者更新后需要重新验证。
 
-## 安装到 iPhone Duo / iPhone / iPad
+## 构建和验证
 
-- **巨魔商店（TrollStore）**：直接导入安装。
-- **Sideloadly / AltStore / SideStore / 爱思助手**：使用个人 Apple ID 签名安装。
+使用 GitHub Actions 的 `xcode-27` 运行环境。设备包标识为 `com.kantotactics.app`，部署目标为 iOS 16，四方向可用。下载 `KantoTactics-iOS-IPA` 制品，解压后自行签名。覆盖旧版前请核对签名身份和实际安装的 Bundle ID，避免卸载导致存档丢失。
+
+```sh
+xcodegen generate
+bash Tests/build.sh iphoneos Release
+python3 Tests/check.py path/to/KantoTactics.ipa
+```
+
+`Tests/check.py` 核对 ZIP 完整性、应用信息和 arm64 可执行文件的编译 SDK。模拟器测试使用固定提交的 [devicehubctl](https://github.com/ChrisThoma/devicehubctl) 控制折叠，仅在构建机上运行。在线页面只记录窗口与元素尺寸。截图来自仓库内自制的本地测试页。通过测试页的验证不能证明原游戏完整离线可玩。
