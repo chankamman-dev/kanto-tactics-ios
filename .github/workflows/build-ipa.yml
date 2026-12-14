@@ -1,61 +1,54 @@
 name: Build iOS IPA
-
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, duo-offline]
+    paths-ignore: ['**.md']
   workflow_dispatch:
-
+permissions:
+  contents: read
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
 jobs:
   build-ipa:
     runs-on: xcode-27
-
+    timeout-minutes: 18
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Select latest Xcode 27 (iOS 27.1+ SDK for iPhone Duo)
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Select Duo SDK and generate project
         run: |
-          echo "Installed Xcode bundles:"
-          ls -d /Applications/Xcode*.app || true
-          LATEST_XCODE=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$LATEST_XCODE" ]; then
-            echo "Selecting $LATEST_XCODE"
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
+          latest=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
+          sudo xcode-select -s "$latest/Contents/Developer"
           xcodebuild -version
-          xcodebuild -showsdks
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build unsigned iOS app
+          xcrun --sdk iphoneos --show-sdk-version
+          brew install xcodegen
+          xcodegen generate
+      - name: Build arm64 and validate IPA
         run: |
-          xcodebuild \
-            -project KantoTactics.xcodeproj \
-            -scheme KantoTactics \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-
-      - name: Package IPA
-        run: |
+          bash Tests/build.sh iphoneos Release
           mkdir -p build/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/KantoTactics.app build/Payload/
           cd build
-          zip -r -y KantoTactics.ipa Payload
-          ls -lh KantoTactics.ipa
-
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+          zip -qry KantoTactics.ipa Payload
+          python3 ../Tests/check.py KantoTactics.ipa
+      - uses: actions/upload-artifact@v4
         with:
           name: KantoTactics-iOS-IPA
           path: build/KantoTactics.ipa
           retention-days: 30
+      - name: Check layout geometry
+        run: |
+          swiftc KantoTactics/DuoLayout.swift Tests/layout.swift -o build/geometry
+          build/geometry
+      - name: Build for Simulator
+        run: bash Tests/build.sh iphonesimulator Debug
+      - name: Check WebKit and Duo transitions
+        run: bash Tests/simulator.sh
+        timeout-minutes: 10
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Duo-Checks
+          path: build/results
+          retention-days: 7

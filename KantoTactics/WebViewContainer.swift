@@ -1,629 +1,302 @@
 import SwiftUI
 import WebKit
-import UIKit
+import Network
 
-enum SafeAreaMode: String, CaseIterable {
-    case immersive = "immersive"
-    case boxed = "boxed"
+@MainActor final class WebViewModel: ObservableObject {
+    static let gameURL = URL(string: "https://einoow.com/playables/kanto-tactics/index.html")!
+    static let homeURL = URL(string: "https://einoow.com/kanto-tactics")!
+    @Published var isLoading = true
+    @Published var hasLoadedOnce = false
+    @Published var loadProgress = 0.0
+    @Published var errorMessage: String?
+    @Published var importError: String?
+    @Published var importing = false
+    @Published var layout = DuoLayout.empty
+    @Published var offline = false
+    @Published var mode: Source = LocalWeb.active != nil && UserDefaults.standard.bool(forKey: "kt_use_folder") ? .folder : .site
+    @Published var alternate = false { didSet { host?.setNeedsLayout() } }
+    @Published var extra = UserDefaults.standard.double(forKey: "kt_duo_outer_top_pad") {
+        didSet { UserDefaults.standard.set(extra, forKey: "kt_duo_outer_top_pad"); host?.setNeedsLayout() }
+    }
+    @Published var orientationMode = OrientationMode(rawValue: UserDefaults.standard.string(forKey: "kt_duo_orientation_mode") ?? "") ?? .auto {
+        didSet { AppDelegate.applyOrientation(orientationMode) }
+    }
+    @Published var revision = 0
+    enum Source: String {
+        case site = "官方游戏"
+        case cached = "浏览缓存"
+        case folder = "本地资源"
+        case home = "官网"
+    }
+    weak var host: GameSurface?
+    private let monitor = NWPathMonitor()
+    private var started = false
+    private var reflow: DispatchWorkItem?
+    private var timeout: DispatchWorkItem?
+    private var attemptedFallback = false
 
-    var label: String {
-        switch self {
-        case .immersive: return "原生铺满避让"
-        case .boxed: return "安全区边框"
+    func attach(_ view: GameSurface) {
+        host = view
+        if started { open(mode); return }
+        started = true
+        monitor.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.offline = path.status != .satisfied
+                if self.host?.initialLoad == true {
+                    self.host?.initialLoad = false
+                    var start = self.mode == .folder ? Source.folder : (self.offline ? .cached : .site)
+                    #if targetEnvironment(simulator)
+                    if Probe.blocked { start = .cached }
+                    if Probe.fixture { start = .folder }
+                    #endif
+                    self.open(start)
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "kt.path"))
+    }
+
+    deinit { monitor.cancel() }
+
+    func preferred(_ pose: Pose) -> Double {
+        let defaults = UserDefaults.standard
+        let key = "kt_zoom_" + pose.rawValue
+        if defaults.object(forKey: key) != nil { return defaults.double(forKey: key) }
+        return defaults.double(forKey: pose.compact ? "kt_duo_zoom_outer" : "kt_duo_zoom_inner")
+    }
+    func setZoom(_ zoom: Double) {
+        UserDefaults.standard.set(zoom, forKey: "kt_zoom_" + layout.pose.rawValue)
+        revision += 1
+        host?.setNeedsLayout()
+    }
+
+    func refreshViewport() {
+        reflow?.cancel()
+        let job = DispatchWorkItem { [weak self] in
+            self?.host?.web.evaluateJavaScript("window.__duoResize?.(); true", completionHandler: nil)
+        }
+        reflow = job
+        DispatchQueue.main.asyncAfter(deadline: .now()+0.085, execute: job)
+    }
+
+    func open(_ source: Source, fallback: Bool = false) {
+        guard let host else { return }
+        let web = host.web
+        web.stopLoading()
+        attemptedFallback = fallback
+        mode = source
+        host.scheme.enabled = source == .folder
+        UserDefaults.standard.set(source == .folder, forKey: "kt_use_folder")
+        errorMessage = nil
+        isLoading = true
+        hasLoadedOnce = false
+        loadProgress = 0
+        let url = source == .folder ? LocalWeb.home : (source == .home ? Self.homeURL : Self.gameURL)
+        let policy: URLRequest.CachePolicy = source == .cached ? .returnCacheDataDontLoad : .useProtocolCachePolicy
+        web.load(URLRequest(url: url, cachePolicy: policy, timeoutInterval: 22))
+        timeout?.cancel()
+        let job = DispatchWorkItem { [weak self] in
+            guard let self, self.isLoading else { return }
+            self.host?.web.stopLoading()
+            self.failed(URLError(.timedOut))
+        }
+        timeout = job
+        DispatchQueue.main.asyncAfter(deadline: .now()+32, execute: job)
+    }
+
+    func finished() {
+        timeout?.cancel()
+        isLoading = false
+        hasLoadedOnce = true
+        errorMessage = nil
+        refreshViewport()
+        if mode == .cached {
+            let job = DispatchWorkItem { [weak self] in
+                self?.host?.web.evaluateJavaScript("!!document.querySelector('.app,.hub,.scene')") { result,_ in
+                    guard let self, self.mode == .cached, result as? Bool == false else { return }
+                    self.errorMessage = "未能从缓存打开游戏。请联网重新进入，或载入本地文件夹。"
+                }
+            }
+            timeout = job
+            DispatchQueue.main.asyncAfter(deadline: .now()+15, execute: job)
+        }
+    }
+
+    func failed(_ error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        timeout?.cancel()
+        if mode == .site && !attemptedFallback && !hasLoadedOnce && ns.domain == NSURLErrorDomain &&
+            [-1001,-1003,-1004,-1005,-1006,-1009].contains(ns.code) {
+            open(.cached, fallback: true)
+            return
+        }
+        isLoading = false
+        errorMessage = mode == .cached ? "没有可用的完整浏览缓存。请联网打开一次游戏，或导入可离线运行的网页文件夹。" : error.localizedDescription
+    }
+
+    func clearBrowserCache() {
+        WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeDiskCache,WKWebsiteDataTypeMemoryCache],
+                                                 modifiedSince: .distantPast) { [weak self] in
+            self?.open(.site)
+        }
+    }
+
+    func install(_ url: URL) {
+        importing = true
+        Task {
+            do {
+                let id = try await Task.detached(priority: .userInitiated) { try LocalWeb.install(from: url) }.value
+                let old = LocalWeb.active
+                UserDefaults.standard.set(id, forKey: "kt_folder")
+                open(.folder)
+                if let old, old.lastPathComponent != id {
+                    Task.detached { try? FileManager.default.removeItem(at: old) }
+                }
+            } catch { importError = error.localizedDescription }
+            importing = false
         }
     }
 }
 
-enum DuoDisplayState: String {
-    case outer = "outer"
-    case inner = "inner"
+// Native bounds represent the CSS viewport. Uniform scaling also transforms hit testing.
+final class GameSurface: UIView {
+    let web: WKWebView
+    let scheme = LocalScheme()
+    weak var model: WebViewModel?
+    var initialLoad = true
+    private var last = DuoLayout.empty
 
-    var label: String {
-        switch self {
-        case .outer: return "外屏 / 紧凑"
-        case .inner: return "内屏展开"
+    init(model: WebViewModel, delegate: GameWebView.Coordinator) {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsPictureInPictureMediaPlayback = false
+        config.setURLSchemeHandler(scheme, forURLScheme: "ktlocal")
+        config.userContentController.add(delegate, name: "ktHaptics")
+        if let url = Bundle.main.url(forResource: "Viewport", withExtension: "js"),
+           let script = try? String(contentsOf: url, encoding: .utf8) {
+            config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         }
+        #if targetEnvironment(simulator)
+        Probe.prepare(config)
+        #endif
+        web = WKWebView(frame: .zero, configuration: config)
+        self.model = model
+        super.init(frame: .zero)
+        clipsToBounds = true
+        addSubview(web)
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        web.scrollView.backgroundColor = .clear
+        web.navigationDelegate = delegate
+        web.uiDelegate = delegate
+        web.allowsLinkPreview = false
+        web.allowsBackForwardNavigationGestures = false
+        web.scrollView.bounces = false
+        web.scrollView.bouncesZoom = false
+        web.scrollView.pinchGestureRecognizer?.isEnabled = false
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        web.scrollView.showsVerticalScrollIndicator = false
+        web.scrollView.showsHorizontalScrollIndicator = false
+        delegate.observeProgress(of: web)
+        #if targetEnvironment(simulator)
+        Probe.observe(self)
+        #endif
     }
-}
+    required init?(coder: NSCoder) { fatalError() }
 
-/// Custom WKWebView that spans full-bleed edge-to-edge while preserving real hardware safeAreaInsets
-/// (which SwiftUI's .ignoresSafeArea() would otherwise strip to .zero), ensuring CSS env(safe-area-inset-*)
-/// and the game's JS safe-area probe always receive accurate hardware cutout / home-indicator insets.
-final class FullBleedSafeAreaWebView: WKWebView {
-    var hardwareSafeAreaInsets: UIEdgeInsets = .zero {
-        didSet {
-            if oldValue != hardwareSafeAreaInsets {
-                safeAreaInsetsDidChange()
-            }
-        }
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        setNeedsLayout()
     }
-
-    var forwardHardwareSafeArea: Bool = true {
-        didSet {
-            if oldValue != forwardHardwareSafeArea {
-                safeAreaInsetsDidChange()
-            }
-        }
-    }
-
-    override var safeAreaInsets: UIEdgeInsets {
-        if forwardHardwareSafeArea {
-            let winInsets = window?.safeAreaInsets ?? .zero
-            return UIEdgeInsets(
-                top: max(hardwareSafeAreaInsets.top, winInsets.top),
-                left: max(hardwareSafeAreaInsets.left, winInsets.left),
-                bottom: max(hardwareSafeAreaInsets.bottom, winInsets.bottom),
-                right: max(hardwareSafeAreaInsets.right, winInsets.right)
-            )
-        }
-        return super.safeAreaInsets
-    }
-
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        safeAreaInsetsDidChange()
+        setNeedsLayout()
     }
-}
-
-final class WebViewModel: ObservableObject {
-    static let gameURL = URL(string: "https://einoow.com/kanto-tactics")!
-
-    @Published var isLoading: Bool = true
-    @Published var hasLoadedOnce: Bool = false
-    @Published var loadProgress: Double = 0.0
-    @Published var errorMessage: String? = nil
-
-    @Published var displayState: DuoDisplayState = .outer
-    @Published var currentWindowSize: CGSize = .zero
-    @Published var currentHardwareInsets: UIEdgeInsets = .zero
-
-    @Published var outerPageZoom: Double {
-        didSet {
-            UserDefaults.standard.set(outerPageZoom, forKey: "kt_duo_zoom_outer")
-            applyCurrentZoom()
-            scheduleViewportReflow()
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let window, let model else { return }
+        let safe = convert(window.safeAreaLayoutGuide.layoutFrame, from: window).intersection(bounds)
+        guard safe.width > 150, safe.height > 150 else { return }
+        var cameras: [CGRect] = [], folds: [CGRect] = []
+        if #available(iOS 27.1, *) {
+            cameras = reservedRegions(kind: .occlusion).map(\.frame)
+            folds = reservedRegions(kind: .division).map(\.frame)
         }
-    }
-
-    @Published var innerPageZoom: Double {
-        didSet {
-            UserDefaults.standard.set(innerPageZoom, forKey: "kt_duo_zoom_inner")
-            applyCurrentZoom()
-            scheduleViewportReflow()
+        let layout = DuoLayout(size: bounds.size, safe: safe, cameras: cameras, folds: folds,
+            alternate: model.alternate, extraTop: model.extra, preferred: model.preferred(Pose(bounds.size)))
+        guard last != layout else { return }
+        last = layout
+        let z = layout.zoom, rect = layout.play
+        UIView.performWithoutAnimation {
+            web.bounds = CGRect(x: 0, y: 0, width: rect.width/z, height: rect.height/z)
+            web.center = CGPoint(x: rect.midX, y: rect.midY)
+            web.transform = CGAffineTransform(scaleX: z, y: z)
         }
-    }
-
-    /// Extra top breathing room on Outer Portrait (punch-hole camera / status area when statusBarHidden=true)
-    @Published var outerTopExtraPadding: Double {
-        didSet {
-            UserDefaults.standard.set(outerTopExtraPadding, forKey: "kt_duo_outer_top_pad")
-            updateWebViewSafeArea()
-            scheduleViewportReflow()
-        }
-    }
-
-    @Published var safeAreaMode: SafeAreaMode {
-        didSet {
-            UserDefaults.standard.set(safeAreaMode.rawValue, forKey: "kt_duo_safe_area_mode")
-            updateWebViewSafeArea()
-            scheduleViewportReflow()
-        }
-    }
-
-    @Published var orientationMode: OrientationMode {
-        didSet {
-            AppDelegate.applyOrientation(orientationMode)
-            scheduleViewportReflow()
-        }
-    }
-
-    var activePageZoom: Double {
-        get {
-            displayState == .inner ? innerPageZoom : outerPageZoom
-        }
-        set {
-            if displayState == .inner {
-                innerPageZoom = newValue
-            } else {
-                outerPageZoom = newValue
-            }
-        }
-    }
-
-    weak var webView: FullBleedSafeAreaWebView?
-    private var reflowWorkItems: [DispatchWorkItem] = []
-
-    init() {
-        let savedOuter = UserDefaults.standard.double(forKey: "kt_duo_zoom_outer")
-        self.outerPageZoom = savedOuter > 0 ? savedOuter : 1.0
-
-        let savedInner = UserDefaults.standard.double(forKey: "kt_duo_zoom_inner")
-        self.innerPageZoom = savedInner > 0 ? savedInner : 1.0
-
-        if UserDefaults.standard.object(forKey: "kt_duo_outer_top_pad") != nil {
-            self.outerTopExtraPadding = UserDefaults.standard.double(forKey: "kt_duo_outer_top_pad")
-        } else {
-            self.outerTopExtraPadding = 10.0
-        }
-
-        let savedSafeArea = UserDefaults.standard.string(forKey: "kt_duo_safe_area_mode") ?? SafeAreaMode.immersive.rawValue
-        self.safeAreaMode = SafeAreaMode(rawValue: savedSafeArea) ?? .immersive
-
-        let savedOrientation = UserDefaults.standard.string(forKey: "kt_duo_orientation_mode") ?? OrientationMode.auto.rawValue
-        self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
-    }
-
-    func updateGeometry(size: CGSize, safeArea: EdgeInsets, horizontalSizeClass: UserInterfaceSizeClass?) {
-        let newState: DuoDisplayState
-        if horizontalSizeClass == .regular || min(size.width, size.height) >= 560 {
-            newState = .inner
-        } else {
-            newState = .outer
-        }
-
-        let uiInsets = UIEdgeInsets(
-            top: safeArea.top,
-            left: safeArea.leading,
-            bottom: safeArea.bottom,
-            right: safeArea.trailing
-        )
-
-        let sizeChanged = abs(currentWindowSize.width - size.width) > 0.5 || abs(currentWindowSize.height - size.height) > 0.5
-        let insetsChanged = currentHardwareInsets != uiInsets
-        let stateChanged = displayState != newState
-
-        currentWindowSize = size
-        currentHardwareInsets = uiInsets
-        if stateChanged {
-            displayState = newState
-        }
-
-        if sizeChanged || insetsChanged || stateChanged {
-            updateWebViewSafeArea()
-            applyCurrentZoom()
-            scheduleViewportReflow()
-        }
-    }
-
-    func updateWebViewSafeArea() {
-        guard let webView = webView else { return }
-        let isOuterPortrait = displayState == .outer && currentWindowSize.height > currentWindowSize.width
-        let extraTop = isOuterPortrait ? CGFloat(outerTopExtraPadding) : 0
-        var adjusted = currentHardwareInsets
-        adjusted.top = max(adjusted.top, extraTop)
-        webView.forwardHardwareSafeArea = (safeAreaMode == .immersive)
-        webView.hardwareSafeAreaInsets = adjusted
-    }
-
-    func applyCurrentZoom() {
-        guard let webView = webView else { return }
-        let target = activePageZoom
-        if abs(webView.pageZoom - target) > 0.001 {
-            webView.pageZoom = target
-        }
-    }
-
-    /// Multi-stage reflow wave across 60ms..1500ms so both layout-Bh_LflOD.js (450ms safe-area probe)
-    /// and React-Three-Fiber's HybridScene ResizeObserver / camera.setViewOffset re-center the 3D hex board
-    /// accurately after outer/inner fold, rotation, or pageZoom changes.
-    func scheduleViewportReflow() {
-        for item in reflowWorkItems {
-            item.cancel()
-        }
-        reflowWorkItems.removeAll()
-
-        let syncJS = """
-        (function() {
-            window.scrollTo(0, 0);
-            var w = window.innerWidth;
-            var h = window.innerHeight;
-            var sceneWrap = document.querySelector('.scene > div');
-            if (sceneWrap && w > 0 && h > 0) {
-                sceneWrap.style.width = (w - 0.5) + 'px';
-                sceneWrap.style.height = (h - 0.5) + 'px';
-                requestAnimationFrame(function() {
-                    sceneWrap.style.width = '100%';
-                    sceneWrap.style.height = '100%';
-                    window.dispatchEvent(new Event('resize'));
-                });
-            }
-            window.dispatchEvent(new Event('resize'));
-            if (window.visualViewport) {
-                try { window.visualViewport.dispatchEvent(new Event('resize')); } catch (e) {}
-            }
-        })();
-        """
-
-        let delays: [TimeInterval] = [0.06, 0.25, 0.58, 1.05, 1.55]
-        for delay in delays {
-            let work = DispatchWorkItem { [weak self] in
-                guard let webView = self?.webView else { return }
-                webView.scrollView.setContentOffset(.zero, animated: false)
-                webView.evaluateJavaScript(syncJS, completionHandler: nil)
-            }
-            reflowWorkItems.append(work)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        }
-    }
-
-    func reload() {
-        errorMessage = nil
-        isLoading = true
-        if let webView = webView {
-            if webView.url == nil {
-                webView.load(URLRequest(url: Self.gameURL))
-            } else {
-                webView.reload()
-            }
-        }
-    }
-
-    func goHome() {
-        errorMessage = nil
-        isLoading = true
-        webView?.load(URLRequest(url: Self.gameURL))
-    }
-
-    func clearCacheAndReload() {
-        let dataTypes: Set<String> = [
-            WKWebsiteDataTypeDiskCache,
-            WKWebsiteDataTypeMemoryCache,
-            WKWebsiteDataTypeOfflineWebApplicationCache
-        ]
-        WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) { [weak self] in
-            DispatchQueue.main.async {
-                self?.goHome()
-            }
+        DispatchQueue.main.async { [weak self] in
+            guard self?.last == layout else { return }
+            self?.model?.layout = layout
+            self?.model?.refreshViewport()
         }
     }
 }
 
 struct GameWebView: UIViewRepresentable {
-    @ObservedObject var viewModel: WebViewModel
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(viewModel: viewModel)
+    @ObservedObject var model: WebViewModel
+    func makeCoordinator() -> Coordinator { Coordinator(viewModel: model) }
+    func makeUIView(context: Context) -> GameSurface {
+        let surface = GameSurface(model: model, delegate: context.coordinator)
+        model.attach(surface)
+        return surface
+    }
+    func updateUIView(_ view: GameSurface, context: Context) { view.setNeedsLayout() }
+    static func dismantleUIView(_ view: GameSurface, coordinator: Coordinator) {
+        view.web.configuration.userContentController.removeScriptMessageHandler(forName: "ktHaptics")
     }
 
-    func makeUIView(context: Context) -> FullBleedSafeAreaWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.allowsAirPlayForMediaPlayback = false
-        config.allowsPictureInPictureMediaPlayback = false
-
-        config.userContentController.add(context.coordinator, name: "ktHaptics")
-
-        let iphoneDuoAdaptJS = """
-        (function() {
-            var vp = document.querySelector('meta[name="viewport"]');
-            var desired = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover';
-            if (vp) {
-                vp.setAttribute('content', desired);
-            } else {
-                vp = document.createElement('meta');
-                vp.name = 'viewport';
-                vp.content = desired;
-                if (document.head) document.head.appendChild(vp);
-            }
-
-            var style = document.createElement('style');
-            style.id = 'kt-iphone-duo-adapt';
-            style.innerHTML = `
-                html, body {
-                    -webkit-touch-callout: none !important;
-                    overscroll-behavior: none !important;
-                    width: 100% !important;
-                    height: 100% !important;
-                    margin: 0 !important;
-                    padding: 0 !important;
-                }
-                *:not(input):not(textarea) {
-                    -webkit-user-select: none !important;
-                    user-select: none !important;
-                }
-                input, textarea {
-                    -webkit-user-select: text !important;
-                    user-select: text !important;
-                    font-size: 16px !important;
-                }
-
-                /* 1. Force WebGL board wrapper & canvas to always fill current viewport */
-                .scene,
-                .scene > div,
-                .scene canvas[data-kt-board] {
-                    width: 100% !important;
-                    height: 100% !important;
-                }
-
-                /* 2. Hide floating Discord/X badge so it never collides with top stage bar */
-                .dc-mini {
-                    display: none !important;
-                }
-
-                /* 3. Hub safe-area padding across iPhone Duo outer & inner displays */
-                .hub-herot {
-                    padding-left: max(18px, env(safe-area-inset-left)) !important;
-                    padding-right: max(18px, env(safe-area-inset-right)) !important;
-                    box-sizing: border-box !important;
-                }
-                .hub-games {
-                    padding-left: max(18px, env(safe-area-inset-left)) !important;
-                    padding-right: max(18px, env(safe-area-inset-right)) !important;
-                    padding-bottom: max(18px, env(safe-area-inset-bottom)) !important;
-                    box-sizing: border-box !important;
-                }
-                @media (orientation: landscape) and (max-height: 520px) {
-                    .hub-rail .hub-hero {
-                        min-height: 290px !important;
-                        padding-top: max(44px, env(safe-area-inset-top)) !important;
-                        box-sizing: border-box !important;
-                    }
-                }
-                @media (orientation: landscape) and (min-height: 521px) and (max-width: 1099px) {
-                    .hub-rail .hub-top,
-                    .hub-rail .hub-hero {
-                        padding-top: env(safe-area-inset-top) !important;
-                    }
-                }
-
-                /* 4. iPhone Duo OUTER PORTRAIT (466x678, data-layout="portrait"):
-                   - Slightly compact card height on short portrait so the hex board gets more vertical room
-                   - Dock [Stats][Items][Bag] inline on the right side of the Fight button row (single-player),
-                     clearing them completely off the bottom-right corner of the hex board! */
-                @media (orientation: portrait) and (max-height: 760px) {
-                    html[data-layout="portrait"] {
-                        --card-h: 76px !important;
-                    }
-                }
-                html[data-layout="portrait"]:not([data-pvp]) .app:has(.itembar.bag:not(:has(.it-slot))):not(:has(.cs-btn)) .bottom > :is(.fight, .combatpanel) {
-                    margin-right: 98px !important;
-                    width: auto !important;
-                }
-                html[data-layout="portrait"]:not([data-pvp]) .app:has(.itembar.bag:not(:has(.it-slot))):has(.cs-btn) .bottom > :is(.fight, .combatpanel) {
-                    margin-right: 144px !important;
-                    width: auto !important;
-                }
-                html[data-layout="portrait"]:not([data-pvp]) .app .itembar.bag:not(:has(.it-slot)) {
-                    --isz: 42px !important;
-                    margin-bottom: -51px !important;
-                    z-index: 15 !important;
-                }
-
-                /* 5. iPhone Duo OUTER LANDSCAPE (678x466, data-layout="landscape"):
-                   Move [Bag][Items][Stats] out of the top-center (where they covered the "普通·2/13" wave chip)
-                   down into the empty bottom-left grass strip below the 2-column bench, symmetric with Fight! */
-                html[data-layout="landscape"] .app .itembar.bag:not(:has(.it-slot)) {
-                    --isz: 40px !important;
-                    left: calc(8px + var(--ins, 0px)) !important;
-                    top: auto !important;
-                    bottom: calc(var(--strip-b, 4px) + var(--strip-h, 72px) + 8px) !important;
-                    z-index: 15 !important;
-                }
-
-                /* 6. iPhone Duo INNER LANDSCAPE (890x626, desktop + narrow):
-                   Shift bag to far-left margin clear of Meowth & bottom-left hexes */
-                html[data-layout="desktop"][data-hud="narrow"] .app .itembar.bag:not(:has(.it-slot)) {
-                    left: max(10px, env(safe-area-inset-left)) !important;
-                }
-
-                .hub-scroll::-webkit-scrollbar,
-                .hub-dock::-webkit-scrollbar,
-                .avt-strip::-webkit-scrollbar {
-                    display: none !important;
-                    width: 0 !important;
-                    height: 0 !important;
-                }
-            `;
-            if (document.head) {
-                document.head.appendChild(style);
-            }
-
-            // Watch root resize inside JS as well so delayed layout settles re-notify Three.js & HUD
-            if (window.ResizeObserver && document.documentElement) {
-                var roTimer1 = 0, roTimer2 = 0;
-                var ro = new ResizeObserver(function() {
-                    clearTimeout(roTimer1);
-                    clearTimeout(roTimer2);
-                    roTimer1 = setTimeout(function() {
-                        window.dispatchEvent(new Event('resize'));
-                    }, 480);
-                    roTimer2 = setTimeout(function() {
-                        window.dispatchEvent(new Event('resize'));
-                    }, 1050);
-                });
-                ro.observe(document.documentElement);
-            }
-
-            try {
-                Object.defineProperty(navigator, 'vibrate', {
-                    configurable: true,
-                    writable: true,
-                    value: function(pattern) {
-                        try {
-                            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ktHaptics) {
-                                var ms = Array.isArray(pattern) ? (pattern[0] || 10) : (Number(pattern) || 10);
-                                window.webkit.messageHandlers.ktHaptics.postMessage(ms);
-                                return true;
-                            }
-                        } catch (e) {}
-                        return false;
-                    }
-                });
-            } catch (e) {}
-        })();
-        """
-
-        let userScript = WKUserScript(
-            source: iphoneDuoAdaptJS,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: false
-        )
-        config.userContentController.addUserScript(userScript)
-
-        let webView = FullBleedSafeAreaWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
-        webView.scrollView.delegate = context.coordinator
-        webView.isOpaque = false
-        webView.allowsLinkPreview = false
-        webView.allowsBackForwardNavigationGestures = false
-        webView.pageZoom = viewModel.activePageZoom
-
-        let bgColor = UIColor(red: 0.06, green: 0.08, blue: 0.14, alpha: 1.0)
-        webView.backgroundColor = bgColor
-        webView.scrollView.backgroundColor = bgColor
-        webView.scrollView.bounces = false
-        webView.scrollView.bouncesZoom = false
-        webView.scrollView.minimumZoomScale = 1.0
-        webView.scrollView.maximumZoomScale = 1.0
-        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
-        webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.scrollView.showsVerticalScrollIndicator = false
-        webView.scrollView.showsHorizontalScrollIndicator = false
-
-        #if DEBUG
-        if #available(iOS 16.4, *) {
-            webView.isInspectable = true
-        }
-        #endif
-
-        context.coordinator.observeProgress(of: webView)
-        viewModel.webView = webView
-        viewModel.updateWebViewSafeArea()
-
-        let request = URLRequest(url: WebViewModel.gameURL, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30)
-        webView.load(request)
-
-        return webView
-    }
-
-    func updateUIView(_ uiView: FullBleedSafeAreaWebView, context: Context) {
-        let targetZoom = viewModel.activePageZoom
-        if abs(uiView.pageZoom - targetZoom) > 0.001 {
-            uiView.pageZoom = targetZoom
-            viewModel.scheduleViewportReflow()
-        }
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate, WKScriptMessageHandler {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let viewModel: WebViewModel
         private var progressObservation: NSKeyValueObservation?
-        private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
-        private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
-
-        init(viewModel: WebViewModel) {
-            self.viewModel = viewModel
-            super.init()
-            lightHaptic.prepare()
-            mediumHaptic.prepare()
-        }
-
-        deinit {
-            progressObservation?.invalidate()
-        }
-
-        func observeProgress(of webView: WKWebView) {
-            progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] webView, _ in
-                DispatchQueue.main.async {
-                    self?.viewModel.loadProgress = webView.estimatedProgress
-                }
+        private var lastHaptic: TimeInterval = 0
+        private let feedback = UIImpactFeedbackGenerator(style: .light)
+        init(viewModel: WebViewModel) { self.viewModel = viewModel; super.init() }
+        func observeProgress(of web: WKWebView) {
+            progressObservation = web.observe(\.estimatedProgress, options: [.new]) { [weak self] web, _ in
+                DispatchQueue.main.async { self?.viewModel.loadProgress = web.estimatedProgress }
             }
         }
-
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            return nil
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard message.frameInfo.isMainFrame, now - lastHaptic > 0.05 else { return }
+            lastHaptic = now
+            feedback.impactOccurred(intensity: (message.body as? Int ?? 10) >= 25 ? 1 : 0.55)
         }
-
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "ktHaptics" else { return }
-            let ms = (message.body as? NSNumber)?.intValue ?? 10
-            DispatchQueue.main.async {
-                if ms >= 25 {
-                    self.mediumHaptic.impactOccurred()
-                    self.mediumHaptic.prepare()
-                } else {
-                    self.lightHaptic.impactOccurred()
-                    self.lightHaptic.prepare()
-                }
-            }
+        func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) { viewModel.finished() }
+        func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { viewModel.failed(error) }
+        func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { viewModel.failed(error) }
+        func webViewWebContentProcessDidTerminate(_ web: WKWebView) {
+            viewModel.open(viewModel.offline && viewModel.mode == .site ? .cached : viewModel.mode)
         }
-
-        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            DispatchQueue.main.async {
-                self.viewModel.isLoading = true
-                self.viewModel.errorMessage = nil
-            }
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            DispatchQueue.main.async {
-                self.viewModel.isLoading = false
-                self.viewModel.hasLoadedOnce = true
-                self.viewModel.errorMessage = nil
-                self.viewModel.updateWebViewSafeArea()
-                self.viewModel.applyCurrentZoom()
-                self.viewModel.scheduleViewportReflow()
-            }
-        }
-
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            handleError(error)
-        }
-
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            handleError(error)
-        }
-
-        private func handleError(_ error: Error) {
-            let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-                return
-            }
-            DispatchQueue.main.async {
-                self.viewModel.isLoading = false
-                self.viewModel.errorMessage = error.localizedDescription
-            }
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-        ) {
-            guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
-                return
-            }
-
-            if navigationAction.targetFrame == nil {
-                if let host = url.host?.lowercased(), host.contains("einoow.com") {
-                    webView.load(navigationAction.request)
-                } else if url.scheme == "http" || url.scheme == "https" {
-                    UIApplication.shared.open(url)
-                }
+        func webView(_ web: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = action.request.url else { decisionHandler(.cancel); return }
+            let host = url.host?.lowercased() ?? ""
+            let local = url.scheme == "ktlocal" && host == "game"
+            let official = url.scheme == "https" && (host == "einoow.com" || host.hasSuffix(".einoow.com"))
+            if viewModel.mode == .folder {
+                decisionHandler(local ? .allow : .cancel)
+            } else if official && action.targetFrame == nil {
                 decisionHandler(.cancel)
-                return
+                web.load(action.request)
+            } else if official || url.absoluteString == "about:blank" || (action.targetFrame?.isMainFrame == false && !local) {
+                decisionHandler(.allow)
+            } else {
+                if action.navigationType == .linkActivated && url.scheme == "https" { UIApplication.shared.open(url) }
+                decisionHandler(.cancel)
             }
-
-            decisionHandler(.allow)
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
-            for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
-        ) -> WKWebView? {
-            if let url = navigationAction.request.url {
-                if let host = url.host?.lowercased(), host.contains("einoow.com") {
-                    webView.load(navigationAction.request)
-                } else if url.scheme == "http" || url.scheme == "https" {
-                    UIApplication.shared.open(url)
-                }
-            }
-            return nil
         }
 
         func webView(
